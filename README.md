@@ -5,6 +5,8 @@ a neural network with thermodynamic parameters to choose which bases pair.
 You can use the bundled model for prediction or train a model with known
 structures, chemical probing profiles, or both.
 
+For modified RNA, see the [pairing rules and Turner energy approximations](docs/modified-pairing.md).
+
 ## Installation
 
 ### Install from PyPI

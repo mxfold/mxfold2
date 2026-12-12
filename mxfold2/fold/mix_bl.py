@@ -16,6 +16,7 @@ class MixedFoldBL(AbstractFold):
     def __init__(self, init_param=None, bl_size: int = 4, max_helix_length: int = 30, **kwargs: dict[str, Any]) -> None:
         super(MixedFoldBL, self).__init__(interface.ZukerMixedBLWrapper(),
                                           kwargs.get('use_fp', False),
+                                          kwargs.get('use_extended_vocab', False),
                                           kwargs.get('modified_only', False))
         self.max_helix_length = max_helix_length
         self.turner = RNAFold(init_param=init_param)

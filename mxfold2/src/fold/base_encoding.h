@@ -45,22 +45,6 @@ public:
         canonical_map_['c'] = 'C';
         canonical_map_['g'] = 'G';
         canonical_map_['u'] = 'U';
-        canonical_map_['t'] = 'U';
-        canonical_map_['T'] = 'U';
-
-        // Initialize origin map and pairedwith map for standard bases
-        origin_map_.resize(256, BASE_ID_INVALID);
-        pairedwith_map_.resize(256);
-        origin_map_['A'] = origin_map_['a'] = 'A';
-        origin_map_['C'] = origin_map_['c'] = 'C';
-        origin_map_['G'] = origin_map_['g'] = 'G';
-        origin_map_['U'] = origin_map_['u'] = 'U';
-        origin_map_['T'] = origin_map_['t'] = 'U';
-        pairedwith_map_['A'] = pairedwith_map_['a'] = "U";
-        pairedwith_map_['C'] = pairedwith_map_['c'] = "G";
-        pairedwith_map_['G'] = pairedwith_map_['g'] = "CU";
-        pairedwith_map_['U'] = pairedwith_map_['u'] = "AG";
-        pairedwith_map_['T'] = pairedwith_map_['t'] = "A";
     }
 
     // Register a new base character with its canonical (parent) base
@@ -103,62 +87,6 @@ public:
             return canonical_map_[id];
         }
         return id; // Return itself if not found
-    }
-
-    // Get the origin (parent) base ID for a given base ID
-    base_id get_origin(base_id id) const {
-        if (id < origin_map_.size() && origin_map_[id] != BASE_ID_INVALID) {
-            return origin_map_[id];
-        }
-        return get_canonical(id);  // Fallback to canonical
-    }
-
-    // Get the pairedwith string for a given base ID
-    const std::string& get_pairedwith(base_id id) const {
-        static const std::string empty;
-        if (id < pairedwith_map_.size()) {
-            return pairedwith_map_[id];
-        }
-        return empty;
-    }
-
-    // Set the origin for a base ID
-    void set_origin(base_id id, base_id origin) {
-        if (origin_map_.size() <= id) {
-            origin_map_.resize(id + 1, BASE_ID_INVALID);
-        }
-        origin_map_[id] = origin;
-    }
-
-    // Set the pairedwith string for a base ID
-    void set_pairedwith(base_id id, const std::string& pairedwith) {
-        if (pairedwith_map_.size() <= id) {
-            pairedwith_map_.resize(id + 1);
-        }
-        pairedwith_map_[id] = pairedwith;
-    }
-
-    // Check if two bases can pair (based on pairedwith information)
-    bool can_pair(base_id id1, base_id id2) const {
-        // Get origin for modified bases to check against pairedwith
-        base_id origin1 = get_origin(id1);
-        base_id origin2 = get_origin(id2);
-
-        // Check if id2's origin is in id1's pairedwith
-        char c2 = static_cast<char>(toupper(origin2 < 256 ? origin2 : 0));
-        const auto& pw1 = get_pairedwith(id1);
-        if (!pw1.empty() && c2 != 0 && pw1.find(c2) != std::string::npos) {
-            return true;
-        }
-
-        // Check reverse: if id1's origin is in id2's pairedwith
-        char c1 = static_cast<char>(toupper(origin1 < 256 ? origin1 : 0));
-        const auto& pw2 = get_pairedwith(id2);
-        if (!pw2.empty() && c1 != 0 && pw2.find(c1) != std::string::npos) {
-            return true;
-        }
-
-        return false;
     }
 
     // Get the base_id for a char32_t character
@@ -224,20 +152,19 @@ public:
         return id < 256;
     }
 
-    // Get lowercase version of a base_id (for standard bases only)
+    // Only canonical RNA letters are case-insensitive. B/b, L/l, etc.
+    // are distinct MODOMICS entries, and T denotes 5-methyluridine.
     static base_id to_lower(base_id id) {
-        if (id >= 'A' && id <= 'Z') {
-            return id + ('a' - 'A');
+        switch (id) {
+            case 'A': case 'C': case 'G': case 'U': return id + ('a' - 'A');
+            default: return id;
         }
-        return id;
     }
 
 private:
     std::unordered_map<char32_t, base_id> char_to_id_;
     std::vector<char32_t> id_to_char_;
     std::vector<base_id> canonical_map_;  // Maps each base_id to its canonical (parent) base
-    std::vector<base_id> origin_map_;     // Maps each base_id to its origin (parent) base
-    std::vector<std::string> pairedwith_map_;  // Maps each base_id to its pairing partners
     base_id next_id_;  // Next available ID for new bases
 
     // Decode a single UTF-8 character from a string starting at position pos

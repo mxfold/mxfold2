@@ -1,5 +1,4 @@
 #include <iostream>
-#include <cctype>
 #include <limits>
 #include <queue>
 #include <stack>
@@ -25,9 +24,8 @@ bool
 Fold::Options::
 allow_paired(char x, char y) const
 {
-    x = std::tolower(x);
-    y = std::tolower(y);
-    return allowed_pairs_[x][y];
+    return allowed_pairs_[BaseEncoding::to_lower(static_cast<unsigned char>(x))]
+                         [BaseEncoding::to_lower(static_cast<unsigned char>(y))];
 }
 
 bool
@@ -45,46 +43,30 @@ bool
 Fold::Options::
 allow_paired_extended(base_id x, base_id y) const
 {
-    // Convert to lowercase for standard bases
     x = BaseEncoding::to_lower(x);
     y = BaseEncoding::to_lower(y);
-
-    // 1. First check the extended pairs hash table
-    uint32_t key = (static_cast<uint32_t>(x) << 16) | y;
-    auto it = extended_pairs_.find(key);
-    if (it != extended_pairs_.end()) {
+    auto lookup = [this](base_id a, base_id b) {
+        return extended_pairs_.find((static_cast<uint32_t>(a) << 16) | b);
+    };
+    // Explicit pair-specific overrides, including false, take priority.
+    auto it = lookup(x, y);
+    if (it != extended_pairs_.end())
         return it->second;
-    }
 
-    // 2. For ASCII bases, fall back to the allowed_pairs_ matrix
-    if (BaseEncoding::is_ascii_base(x) && BaseEncoding::is_ascii_base(y)) {
-        return allowed_pairs_[x][y];
-    }
-
-    // 3. Fall back to canonical (parent) bases
     const auto& enc = get_encoding();
-    base_id cx = enc.get_canonical(x);
-    base_id cy = enc.get_canonical(y);
-
-    // If canonical is different, try the canonical pair
-    if (cx != x || cy != y) {
-        cx = BaseEncoding::to_lower(cx);
-        cy = BaseEncoding::to_lower(cy);
-
-        // Check extended pairs for canonical bases
-        uint32_t ckey = (static_cast<uint32_t>(cx) << 16) | cy;
-        auto cit = extended_pairs_.find(ckey);
-        if (cit != extended_pairs_.end()) {
-            return cit->second;
-        }
-
-        // Check allowed_pairs_ for canonical ASCII bases
-        if (BaseEncoding::is_ascii_base(cx) && BaseEncoding::is_ascii_base(cy)) {
-            return allowed_pairs_[cx][cy];
-        }
+    auto px = BaseEncoding::to_lower(enc.get_canonical(x));
+    auto py = BaseEncoding::to_lower(enc.get_canonical(y));
+    if (px != x && py != y) {
+        // Each check has exactly one modification. Never try (px, py):
+        // doing so would restore pairs excluded by the dictionary.
+        auto left = lookup(x, py);
+        auto right = lookup(px, y);
+        return left != extended_pairs_.end() && left->second &&
+               right != extended_pairs_.end() && right->second;
     }
-
-    return false;
+    return px == x && py == y &&
+        BaseEncoding::is_ascii_base(x) && BaseEncoding::is_ascii_base(y)
+        && allowed_pairs_[x][y];
 }
 
 bool

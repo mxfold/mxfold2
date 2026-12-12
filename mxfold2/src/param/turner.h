@@ -46,23 +46,50 @@ class TurnerNearestNeighbor
     private:
         static auto convert_sequence(const std::string& seq) -> SeqType;
         static auto convert_sequence_extended(const std::string& seq,
-                                               const BaseEncoding& encoding,
-                                               std::vector<base_id>& seq_ids_out) -> SeqType;
+                                               const BaseEncoding& encoding) -> SeqType;
 
-        // Get pair type at positions i, j (supports modified bases)
-        int get_pair_type(size_t i, size_t j) const;
+        // Equal weights for the two oriented projections of a noncanonical
+        // pair. A standard pair has just one type and takes the fast path.
+        struct PairTypes {
+            int left, right;
 
-        // Static function: compute pair type for two base_ids
-        static int get_pair_type_extended(base_id id1, base_id id2,
-                                           const BaseEncoding& encoding);
+            template<class F>
+            ScoreType mean(F score) const {
+                if (left == right) return score(left);
+                return 0.5f * (score(left) + score(right));
+            }
 
-        // Convert base_id to index (0-4)
+            template<class F>
+            void distribute(ScoreType weight, F count) const {
+                if (left == right) {
+                    count(left, weight);
+                } else {
+                    count(left, 0.5f * weight);
+                    count(right, 0.5f * weight);
+                }
+            }
+
+            template<class F>
+            ScoreType mean(PairTypes other, F score) const {
+                return mean([&](int a) {
+                    return other.mean([&](int b) { return score(a, b); });
+                });
+            }
+
+            template<class F>
+            void distribute(PairTypes other, ScoreType weight, F count) const {
+                distribute(weight, [&](int a, ScoreType w) {
+                    other.distribute(w, [&](int b, ScoreType v) { count(a, b, v); });
+                });
+            }
+        };
+
+        PairTypes pair_types(size_t i, size_t j) const;
+        ScoreType score_loop_types(size_t i, size_t j, size_t k, size_t l, int type1, int type2) const;
+        void count_loop_types(size_t i, size_t j, size_t k, size_t l, int type1, int type2, ScoreType v);
         static short base_id_to_index(base_id id);
 
-    private:
         SeqType seq2_;
-        std::vector<base_id> seq_ids_;              // Original base_id array
-        std::shared_ptr<BaseEncoding> encoding_;
 
         bool use_score_hairpin_at_least_;
         bool use_score_bulge_at_least_;

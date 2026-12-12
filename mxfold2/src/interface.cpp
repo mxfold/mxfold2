@@ -49,19 +49,13 @@ void setup_modified_bases(std::shared_ptr<BaseEncoding>& encoding,
             auto props = py::cast<py::dict>(item.second);
 
             std::string origin_str = py::cast<std::string>(props["origin"]);
-            std::string pairedwith = py::cast<std::string>(props["pairedwith"]);
 
             // Get origin base ID
             auto origin_ids = encoding->encode(origin_str);
             base_id origin_id = origin_ids.empty() ? 0 : origin_ids[0];
 
-            // Always register the base (handles already-registered case correctly,
-            // and ensures Unicode chars get proper base_ids instead of fallback 0)
-            base_id new_id = encoding->register_base(code, origin_id);
-
-            // Set origin and pairedwith
-            encoding->set_origin(new_id, origin_id);
-            encoding->set_pairedwith(new_id, pairedwith);
+            // Pairing permissions are supplied separately in pairing_rules.
+            encoding->register_base(code, origin_id);
         } catch (const std::exception& e) {
             std::cerr << "Warning: failed to register modified base: "
                       << e.what() << std::endl;
@@ -224,9 +218,6 @@ protected:
                 continue;
             }
 
-            // Apply to_lower to match the lookup in allow_paired_extended
-            id1 = BaseEncoding::to_lower(id1);
-            id2 = BaseEncoding::to_lower(id2);
             options.set_extended_pair(id1, id2, allowed);
         }
 

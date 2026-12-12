@@ -97,8 +97,10 @@ class Fold
                 return *this;
             }
 
-            Options& set_allowed_pair(char x, char y)
+            Options& set_allowed_pair(unsigned char x, unsigned char y)
             {
+                x = BaseEncoding::to_lower(x);
+                y = BaseEncoding::to_lower(y);
                 allowed_pairs_[x][y] = allowed_pairs_[y][x] = true;
                 return *this;
             }
@@ -106,8 +108,15 @@ class Fold
             // Set extended pair using base IDs (for Unicode support)
             Options& set_extended_pair(base_id x, base_id y, bool allowed = true)
             {
+                x = BaseEncoding::to_lower(x);
+                y = BaseEncoding::to_lower(y);
                 uint32_t key1 = (static_cast<uint32_t>(x) << 16) | y;
                 uint32_t key2 = (static_cast<uint32_t>(y) << 16) | x;
+                // Both orientations describe the same pair. An explicit
+                // denial wins even when a reverse entry is visited later.
+                auto it = extended_pairs_.find(key1);
+                if (it != extended_pairs_.end() && !it->second)
+                    return *this;
                 extended_pairs_[key1] = allowed;
                 extended_pairs_[key2] = allowed;
                 return *this;
@@ -169,7 +178,7 @@ class Fold
                 -> std::tuple<TriMatrix<float>, std::vector<std::vector<float>>>;
             bool allow_paired(char x, char y) const;
             bool allow_paired(const std::string& seq, u_int32_t i, u_int32_t j) const;
-            // Extended pairing check with fallback to canonical bases
+            // Two modified partners must each accept the other parent.
             bool allow_paired_extended(base_id x, base_id y) const;
             bool allow_paired_extended(const std::vector<base_id>& seq_ids, u_int32_t i, u_int32_t j) const;
         };

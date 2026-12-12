@@ -33,14 +33,14 @@ supported_nucleosides = {
 # fmt: on
 
 STANDARD_BASES: frozenset[str] = frozenset(
-    {"A", "C", "G", "U", "T", "a", "c", "g", "u", "t"}
+    {"A", "C", "G", "U", "a", "c", "g", "u"}
 )
 
-_STANDARD_LOWER: frozenset[str] = frozenset({"a", "c", "g", "u", "t"})
+_STANDARD_LOWER: frozenset[str] = frozenset({"a", "c", "g", "u"})
 
 
 def normalize_seq(seq: str) -> str:
-    """Normalize a sequence by uppercasing only standard bases (a/c/g/u/t).
+    """Normalize a sequence by uppercasing only standard bases (a/c/g/u).
 
     All other characters (modified base codes, Unicode symbols, etc.)
     are preserved as-is. This is critical because some modified base
@@ -144,6 +144,8 @@ def generate_pairing_rules(
     Codes are used as-is (case-sensitive) since some modified base codes
     in MODOMICS use case to distinguish different molecules (e.g., 'B' vs 'b').
     Standard bases are represented in uppercase (after normalize_seq).
+    Only direct rules are materialized. For two modifications, the fold
+    engine intersects the two single-modification permissions at lookup.
 
     Args:
         include_standard: Whether to include standard base pairs (A-U, G-C, G-U)
@@ -166,6 +168,8 @@ def generate_pairing_rules(
             rules[pair] = True
 
     for code, base in active_nucleosides.items():
+        if code in STANDARD_BASES:
+            continue
         for partner in base.pairedwith:
             rules[(code, partner)] = True
             rules[(partner, code)] = True
@@ -207,8 +211,8 @@ def get_canonical_base(code: str) -> str:
     """
     if code in active_nucleosides:
         return active_nucleosides[code].origin
-    if code.upper() in {"A", "C", "G", "U", "T"}:
-        return "U" if code.upper() == "T" else code.upper()
+    if code in STANDARD_BASES:
+        return code.upper()
     return code
 
 
@@ -232,8 +236,6 @@ def get_pairing_partners(code: str) -> str:
         "g": "cu",
         "C": "G",
         "c": "g",
-        "T": "A",
-        "t": "a",
     }
     return standard_pairs.get(code, "")
 

@@ -8,7 +8,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from ..nucleosides import (
-    active_nucleosides,
     get_modified_positions,
     has_modified_in_range,
     generate_pairing_rules,
@@ -28,22 +27,12 @@ class AbstractFold(nn.Module):
         self.modified_only = modified_only
         self.use_fp = use_fp
         self.use_extended_vocab = use_extended_vocab
-        if use_fp or use_extended_vocab:
-            self.allowed_pairs = ""
-            for v in active_nucleosides.values():
-                for s in v.pairedwith:
-                    # C++ allowed_pairs_ is 256x256 ASCII matrix; Unicode pairs
-                    # are handled via pairing_rules -> set_extended_pairing_rules
-                    if ord(v.code) < 128 and ord(s) < 128:
-                        self.allowed_pairs += v.code + s
-            self.allowed_pairs = self.allowed_pairs.lower()  # C++ allow_paired() uses tolower
-            # Generate pairing rules dictionary for extended Unicode support
-            self.pairing_rules: Optional[Dict[Tuple[str, str], bool]] = (
-                generate_pairing_rules()
-            )
-        else:
-            self.allowed_pairs = "aucggu"
-            self.pairing_rules = None
+        self.allowed_pairs = "aucggu"
+        # Keep modification codes case-sensitive. The extended table covers
+        # both ASCII and Unicode and is the sole source of modification rules.
+        self.pairing_rules: Optional[Dict[Tuple[str, str], bool]] = (
+            generate_pairing_rules() if use_fp or use_extended_vocab else None
+        )
 
     def __deepcopy__(self, memo):
         cls = self.__class__

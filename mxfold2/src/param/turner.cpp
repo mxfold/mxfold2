@@ -15,17 +15,7 @@ convert_sequence(const std::string& seq) -> SeqType
     const auto L = seq.size();
     SeqType converted_seq(L+2);
     std::transform(std::begin(seq), std::end(seq), &converted_seq[1],
-                [](auto x) {
-                    switch (tolower(x)) {
-                        default:  return 0; break;
-                        case 'a': return 1; break;
-                        case 'c': return 2; break;
-                        case 'g': return 3; break;
-                        case 'u':
-                        case 't': return 4; break;
-                    }
-                });
-
+                [](unsigned char x) { return base_id_to_index(x); });
     converted_seq[0] = converted_seq[L];
     converted_seq[L+1] = converted_seq[1];
 
@@ -53,96 +43,39 @@ base_id_to_index(base_id id)
         case 'A': case 'a': return 1;
         case 'C': case 'c': return 2;
         case 'G': case 'g': return 3;
-        case 'U': case 'u':
-        case 'T': case 't': return 4;
+        case 'U': case 'u': return 4;
         default: return 0;
     }
 }
 
-// static
-int
+auto
 TurnerNearestNeighbor::
-get_pair_type_extended(base_id id1, base_id id2, const BaseEncoding& encoding)
+pair_types(size_t i, size_t j) const -> PairTypes
 {
-    // Step 1: Get origin for both bases
-    base_id origin1 = encoding.get_origin(id1);
-    base_id origin2 = encoding.get_origin(id2);
-    short idx1 = base_id_to_index(origin1);
-    short idx2 = base_id_to_index(origin2);
+    const auto a = seq2_[i], b = seq2_[j];
+    const auto type = complement_pair[a][b];
+    if (type != 0 || a == 0 || b == 0)
+        return {type, type};
 
-    // Step 2: Check complement_pair using origins
-    int type = complement_pair[idx1][idx2];
-    if (type != 0) {
-        return type;  // Standard pair exists between origins
-    }
-
-    // Step 3: No standard pair between origins, check pairedwith
-    // Use origin-priority rule: prefer the type based on partner's standard pair
-
-    // Check id2's standard partners
-    const std::string& pw2 = encoding.get_pairedwith(id2);
-    if (!pw2.empty()) {
-        // Find a standard partner for id2 that gives a valid pair type
-        for (char c : pw2) {
-            short partner_idx = base_id_to_index(static_cast<base_id>(c));
-            if (partner_idx != 0) {
-                // Get pair type between idx2 and partner_idx
-                int candidate = complement_pair[idx2][partner_idx];
-                if (candidate != 0) {
-                    return candidate;
-                }
-            }
-        }
-    }
-
-    // Check id1's standard partners as fallback
-    const std::string& pw1 = encoding.get_pairedwith(id1);
-    if (!pw1.empty()) {
-        for (char c : pw1) {
-            short partner_idx = base_id_to_index(static_cast<base_id>(c));
-            if (partner_idx != 0) {
-                int candidate = complement_pair[idx1][partner_idx];
-                if (candidate != 0) {
-                    return candidate;
-                }
-            }
-        }
-    }
-
-    return 0;  // Unable to determine
-}
-
-int
-TurnerNearestNeighbor::
-get_pair_type(size_t i, size_t j) const
-{
-    if (!encoding_ || seq_ids_.empty()) {
-        // Fallback: use traditional complement_pair
-        return complement_pair[seq2_[i]][seq2_[j]];
-    }
-    // Use extended pair type calculation with original base_ids
-    // Note: seq_ids_ is 0-indexed, seq2_ is 1-indexed with padding
-    // seq_ids_[k] corresponds to seq2_[k+1]
-    if (i == 0 || j == 0 || i > seq_ids_.size() || j > seq_ids_.size()) {
-        return complement_pair[seq2_[i]][seq2_[j]];
-    }
-    return get_pair_type_extended(seq_ids_[i-1], seq_ids_[j-1], *encoding_);
+    // Keep one parent at a time, replacing the other by its Watson-Crick
+    // complement. E.g. I-C (parents A-C) uses AU and GC, C-I uses CG and UA.
+    // This is a score approximation, never a test of pair eligibility.
+    static constexpr short wc[] = {0, 4, 3, 2, 1};
+    return {complement_pair[a][wc[a]], complement_pair[wc[b]][b]};
 }
 
 // static
 auto
 TurnerNearestNeighbor::
-convert_sequence_extended(const std::string& seq,
-                          const BaseEncoding& encoding,
-                          std::vector<base_id>& seq_ids_out) -> SeqType
+convert_sequence_extended(const std::string& seq, const BaseEncoding& encoding) -> SeqType
 {
-    seq_ids_out = encoding.encode(seq);
-    const auto L = seq_ids_out.size();
+    const auto ids = encoding.encode(seq);
+    const auto L = ids.size();
     SeqType converted_seq(L+2);
 
     for (size_t i = 0; i < L; ++i) {
         // Use origin base's index for sequence conversion
-        base_id origin = encoding.get_origin(seq_ids_out[i]);
+        base_id origin = encoding.get_canonical(ids[i]);
         converted_seq[i+1] = base_id_to_index(origin);
     }
 
@@ -267,9 +200,7 @@ TurnerNearestNeighbor(const std::string& seq, pybind11::object obj) :
 TurnerNearestNeighbor::
 TurnerNearestNeighbor(const std::string& seq, pybind11::object obj,
                       std::shared_ptr<BaseEncoding> encoding) :
-    seq2_(),  // Will be initialized in constructor body (avoid convert_sequence UB on multi-byte UTF-8)
-    seq_ids_(),
-    encoding_(encoding),
+    seq2_(encoding ? convert_sequence_extended(seq, *encoding) : convert_sequence(seq)),
 #if 0
     use_score_hairpin_at_least_(py::hasattr(obj, "score_hairpin_at_least")),
     use_score_bulge_at_least_(py::hasattr(obj, "score_bulge_at_least")),
@@ -338,21 +269,6 @@ TurnerNearestNeighbor(const std::string& seq, pybind11::object obj,
     cache_score_bulge_(score_bulge_.size(), 0),
     cache_score_internal_(score_internal_.size(), 0)
 {
-    // Initialize seq2_ using encoding (character-based) or fallback to byte-based conversion
-    if (encoding_) {
-        seq_ids_ = encoding_->encode(seq);
-        const auto L = seq_ids_.size();
-        seq2_.resize(L + 2);
-        for (size_t i = 0; i < L; ++i) {
-            base_id origin = encoding_->get_origin(seq_ids_[i]);
-            seq2_[i + 1] = base_id_to_index(origin);
-        }
-        seq2_[0] = seq2_[L];
-        seq2_[L + 1] = seq2_[1];
-    } else {
-        seq2_ = convert_sequence(seq);  // Fallback for non-encoding path
-    }
-
     if (use_score_hairpin_at_least_)
     {
         for (auto i=0; i<4; ++i)
@@ -407,12 +323,11 @@ score_hairpin(size_t i, size_t j) const -> ScoreType
 
     if (l < 3) return e;
 
-    const auto type = get_pair_type(i, j);
-    if (l == 3)
-        e += type > 2 ? score_terminalAU_[0] : 0;
-    else
-        e += score_mismatch_hairpin_(type, seq2_[i+1], seq2_[j-1]);
-
+    e += pair_types(i, j).mean([&](int type) {
+        if (l == 3)
+            return type > 2 ? score_terminalAU_[0] : 0.f;
+        return score_mismatch_hairpin_(type, seq2_[i+1], seq2_[j-1]);
+    });
     return e;
 }
 
@@ -449,22 +364,28 @@ count_hairpin(size_t i, size_t j, ScoreType v)
 
     if (l < 3) return;
 
-    const auto type = get_pair_type(i, j);
-    if (l == 3)
-    {
-        if (type > 2)
-            count_terminalAU_[0] += v;
-    }
-    else
-        count_mismatch_hairpin_(type, seq2_[i+1], seq2_[j-1]) += v;
+    pair_types(i, j).distribute(v, [&](int type, ScoreType w) {
+        if (l == 3) {
+            if (type > 2) count_terminalAU_[0] += w;
+        } else {
+            count_mismatch_hairpin_(type, seq2_[i+1], seq2_[j-1]) += w;
+        }
+    });
 }
 
 auto
 TurnerNearestNeighbor::
 score_single_loop(size_t i, size_t j, size_t k, size_t l) const -> ScoreType
 {
-    const auto type1 = get_pair_type(i, j);
-    const auto type2 = get_pair_type(l, k);
+    return pair_types(i, j).mean(pair_types(l, k), [&](int a, int b) {
+        return score_loop_types(i, j, k, l, a, b);
+    });
+}
+
+auto
+TurnerNearestNeighbor::
+score_loop_types(size_t i, size_t j, size_t k, size_t l, int type1, int type2) const -> ScoreType
+{
     const auto l1 = (k-1)-(i+1)+1;
     const auto l2 = (j-1)-(l+1)+1;
     const auto [ls, ll] = std::minmax(l1, l2);
@@ -524,8 +445,15 @@ void
 TurnerNearestNeighbor::
 count_single_loop(size_t i, size_t j, size_t k, size_t l, ScoreType v)
 {
-    const auto type1 = get_pair_type(i, j);
-    const auto type2 = get_pair_type(l, k);
+    pair_types(i, j).distribute(pair_types(l, k), v, [&](int a, int b, ScoreType w) {
+        count_loop_types(i, j, k, l, a, b, w);
+    });
+}
+
+void
+TurnerNearestNeighbor::
+count_loop_types(size_t i, size_t j, size_t k, size_t l, int type1, int type2, ScoreType v)
+{
     const auto l1 = (k-1)-(i+1)+1;
     const auto l2 = (j-1)-(l+1)+1;
     const auto [ls, ll] = std::minmax(l1, l2);
@@ -667,9 +595,8 @@ score_helix(size_t i, size_t j, size_t m) const -> ScoreType
     auto e = ScoreType(0.);
     for (size_t k=1; k<m; k++)
     {
-        const auto type1 = get_pair_type(i+(k-1), j-(k-1));
-        const auto type2 = get_pair_type(j-k, i+k);
-        e += score_stack_(type1, type2);
+        e += pair_types(i+k-1, j-k+1).mean(pair_types(j-k, i+k),
+            [&](int a, int b) { return score_stack_(a, b); });
     }
     return e;
 }
@@ -680,9 +607,8 @@ count_helix(size_t i, size_t j, size_t m, ScoreType v)
 {
     for (size_t k=1; k<m; k++)
     {
-        const auto type1 = get_pair_type(i+(k-1), j-(k-1));
-        const auto type2 = get_pair_type(j-k, i+k);
-        count_stack_(type1, type2) += v;
+        pair_types(i+k-1, j-k+1).distribute(pair_types(j-k, i+k), v,
+            [&](int a, int b, ScoreType w) { count_stack_(a, b) += w; });
     }
 }
 
@@ -690,27 +616,28 @@ auto
 TurnerNearestNeighbor::
 score_multi_loop(size_t i, size_t j) const -> ScoreType
 {
-    auto e = 0.;
-    const auto type = get_pair_type(j, i);
-    e += score_mismatch_multi_(type, seq2_[j-1], seq2_[i+1]);
-    if (type > 2)
-        e += score_terminalAU_[0];
-    e += score_ml_intern_[0];
-    e += score_ml_closing_[0];
-
-    return e;
+    return pair_types(j, i).mean([&](int type) {
+        auto e = 0.;
+        e += score_mismatch_multi_(type, seq2_[j-1], seq2_[i+1]);
+        if (type > 2)
+            e += score_terminalAU_[0];
+        e += score_ml_intern_[0];
+        e += score_ml_closing_[0];
+        return e;
+    });
 }
 
 void
 TurnerNearestNeighbor::
 count_multi_loop(size_t i, size_t j, ScoreType v)
 {
-    const auto type = get_pair_type(j, i);
-    count_mismatch_multi_(type, seq2_[j-1], seq2_[i+1]) += v;
-    if (type > 2)
-        count_terminalAU_[0] += v;
-    count_ml_intern_[0] += v;
-    count_ml_closing_[0] += v;
+    pair_types(j, i).distribute(v, [&](int type, ScoreType w) {
+        count_mismatch_multi_(type, seq2_[j-1], seq2_[i+1]) += w;
+        if (type > 2)
+            count_terminalAU_[0] += w;
+        count_ml_intern_[0] += w;
+        count_ml_closing_[0] += w;
+    });
 }
 
 auto
@@ -718,19 +645,19 @@ TurnerNearestNeighbor::
 score_multi_paired(size_t i, size_t j) const -> ScoreType
 {
     const auto L = seq2_.size()-2;
-    auto e = 0.;
-    const auto type = get_pair_type(i, j);
-    if (i-1>=1 && j+1<=L)
-        e += score_mismatch_multi_(type, seq2_[i-1], seq2_[j+1]);
-    else if (i-1>=1)
-        e += score_dangle5_(type, seq2_[i-1]);
-    else if (j+1<=L)
-        e += score_dangle3_(type, seq2_[j+1]);
-    if (type > 2)
-        e += score_terminalAU_[0];
-    e += score_ml_intern_[0];
-
-    return e;
+    return pair_types(i, j).mean([&](int type) {
+        auto e = 0.;
+        if (i-1>=1 && j+1<=L)
+            e += score_mismatch_multi_(type, seq2_[i-1], seq2_[j+1]);
+        else if (i-1>=1)
+            e += score_dangle5_(type, seq2_[i-1]);
+        else if (j+1<=L)
+            e += score_dangle3_(type, seq2_[j+1]);
+        if (type > 2)
+            e += score_terminalAU_[0];
+        e += score_ml_intern_[0];
+        return e;
+    });
 }
 
 void
@@ -738,16 +665,17 @@ TurnerNearestNeighbor::
 count_multi_paired(size_t i, size_t j, ScoreType v)
 {
     const auto L = seq2_.size()-2;
-    const auto type = get_pair_type(i, j);
-    if (i-1>=1 && j+1<=L)
-        count_mismatch_multi_(type, seq2_[i-1], seq2_[j+1]) += v;
-    else if (i-1>=1)
-        count_dangle5_(type, seq2_[i-1]) += v;
-    else if (j+1<=L)
-        count_dangle3_(type, seq2_[j+1]) += v;
-    if (type > 2)
-        count_terminalAU_[0] += v;
-    count_ml_intern_[0] += v;
+    pair_types(i, j).distribute(v, [&](int type, ScoreType w) {
+        if (i-1>=1 && j+1<=L)
+            count_mismatch_multi_(type, seq2_[i-1], seq2_[j+1]) += w;
+        else if (i-1>=1)
+            count_dangle5_(type, seq2_[i-1]) += w;
+        else if (j+1<=L)
+            count_dangle3_(type, seq2_[j+1]) += w;
+        if (type > 2)
+            count_terminalAU_[0] += w;
+        count_ml_intern_[0] += w;
+    });
 }
 
 auto
@@ -769,18 +697,18 @@ TurnerNearestNeighbor::
 score_external_paired(size_t i, size_t j) const -> ScoreType
 {
     const auto L = seq2_.size()-2;
-    auto e = 0.;
-    const auto type = get_pair_type(i, j);
-    if (i-1>=1 && j+1<=L)
-        e += score_mismatch_external_(type, seq2_[i-1], seq2_[j+1]);
-    else if (i-1>=1)
-        e += score_dangle5_(type, seq2_[i-1]);
-    else if (j+1<=L)
-        e += score_dangle3_(type, seq2_[j+1]);
-    if (type > 2)
-        e += score_terminalAU_[0];
-
-    return e;
+    return pair_types(i, j).mean([&](int type) {
+        auto e = 0.;
+        if (i-1>=1 && j+1<=L)
+            e += score_mismatch_external_(type, seq2_[i-1], seq2_[j+1]);
+        else if (i-1>=1)
+            e += score_dangle5_(type, seq2_[i-1]);
+        else if (j+1<=L)
+            e += score_dangle3_(type, seq2_[j+1]);
+        if (type > 2)
+            e += score_terminalAU_[0];
+        return e;
+    });
 }
 
 void
@@ -788,13 +716,14 @@ TurnerNearestNeighbor::
 count_external_paired(size_t i, size_t j, ScoreType v)
 {
     const auto L = seq2_.size()-2;
-    const auto type = get_pair_type(i, j);
-    if (i-1>=1 && j+1<=L)
-        count_mismatch_external_(type, seq2_[i-1], seq2_[j+1]) += v;
-    else if (i-1>=1)
-        count_dangle5_(type, seq2_[i-1]) += v;
-    else if (j+1<=L)
-        count_dangle3_(type, seq2_[j+1]) += v;
-    if (type > 2)
-        count_terminalAU_[0] += v;
+    pair_types(i, j).distribute(v, [&](int type, ScoreType w) {
+        if (i-1>=1 && j+1<=L)
+            count_mismatch_external_(type, seq2_[i-1], seq2_[j+1]) += w;
+        else if (i-1>=1)
+            count_dangle5_(type, seq2_[i-1]) += w;
+        else if (j+1<=L)
+            count_dangle3_(type, seq2_[j+1]) += w;
+        if (type > 2)
+            count_terminalAU_[0] += w;
+    });
 }

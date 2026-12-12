@@ -15,6 +15,7 @@ class ZukerFoldBL(AbstractFold):
     def __init__(self, bl_size: int = 4, max_helix_length: int = 30, **kwargs: dict[str, Any]):
         super(ZukerFoldBL, self).__init__(interface.ZukerPositionalBLWrapper(),
                                           kwargs.get('use_fp', False),
+                                          kwargs.get('use_extended_vocab', False),
                                           kwargs.get('modified_only', False))
 
         self.max_helix_length = max_helix_length

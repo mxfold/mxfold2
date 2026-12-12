@@ -14,19 +14,22 @@ auto
 CONTRAfoldNearestNeighbor::
 convert_sequence(const std::string& seq) -> SeqType
 {
-    const auto L = seq.size();
-    SeqType converted_seq(L+2);
-    std::transform(std::begin(seq), std::end(seq), &converted_seq[1],
-                [](auto x) {
-                    switch (tolower(x)) {
-                        case 'a': return 0; break;
-                        case 'c': return 1; break;
-                        case 'g': return 2; break;
-                        case 'u':
-                        case 't': return 3; break;
-                        default:  return 4; break;
-                    }
-                });
+    // CONTRAfold has only four known bases. Keep one unknown index per
+    // other RNA symbol, including multibyte UTF-8 modification codes.
+    SeqType converted_seq(1);
+    converted_seq.reserve(seq.size() + 2);
+    for (unsigned char x : seq) {
+        if ((x & 0xc0) == 0x80) continue;  // UTF-8 continuation
+        switch (x) {
+            case 'A': case 'a': converted_seq.push_back(0); break;
+            case 'C': case 'c': converted_seq.push_back(1); break;
+            case 'G': case 'g': converted_seq.push_back(2); break;
+            case 'U': case 'u': converted_seq.push_back(3); break;
+            default: converted_seq.push_back(4); break;
+        }
+    }
+    const auto L = converted_seq.size() - 1;
+    converted_seq.push_back(0);
 
     converted_seq[0] = converted_seq[L];
     converted_seq[L+1] = converted_seq[1];

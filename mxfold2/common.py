@@ -46,6 +46,10 @@ class Common:
         set_active_nucleosides(vienna_compat=vienna_compat)
 
         if args.model == "Turner":
+            pairing_options = {
+                "use_fp": getattr(args, "use_fp", False),
+                "use_extended_vocab": getattr(args, "use_extended_vocab", False),
+            }
             if args.fold == "Zuker":
                 from .fold.rnafold import RNAFold
 
@@ -53,9 +57,9 @@ class Common:
                     args.param = ""
                     from . import param_turner2004
 
-                    return RNAFold(init_param=param_turner2004), {}
+                    return RNAFold(init_param=param_turner2004, **pairing_options), {}
                 else:
-                    return RNAFold(), {}
+                    return RNAFold(**pairing_options), {}
 
             elif args.fold == "LinFold" or args.fold == "LinearFold":
                 from .fold.linfoldv import LinFoldV
@@ -65,10 +69,10 @@ class Common:
                     from . import param_turner2004
 
                     return LinFoldV(
-                        init_param=param_turner2004, beam_size=args.beam_size
+                        init_param=param_turner2004, beam_size=args.beam_size, **pairing_options
                     ), {}
                 else:
-                    return LinFoldV(beam_size=args.beam_size), {}
+                    return LinFoldV(beam_size=args.beam_size, **pairing_options), {}
 
         elif args.model == "CONTRAfold":
             if args.fold == "Zuker":

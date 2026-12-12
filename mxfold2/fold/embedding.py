@@ -8,7 +8,8 @@ import torch.nn as nn
 
 from rdkit import Chem, RDLogger
 from rdkit.Chem import rdFingerprintGenerator
-from mxfold2.nucleosides import active_nucleosides, normalize_seq
+from mxfold2 import nucleosides
+from mxfold2.nucleosides import normalize_seq
 
 RDLogger.logger().setLevel(RDLogger.CRITICAL)
 
@@ -87,7 +88,7 @@ class ExtendedSparseEmbedding(nn.Module):
 
         # Dynamically add modified bases from active nucleoside dictionary
         next_id = 5
-        for code in active_nucleosides.keys():
+        for code in nucleosides.active_nucleosides.keys():
             if code not in self.vocab:  # use code as-is (case-sensitive)
                 self.vocab[code] = next_id
                 next_id += 1
@@ -115,7 +116,7 @@ class ECFPEmbedding(nn.Module):
         self.linear = nn.Linear(nbits, dim)
         em = {}
         fpgen = rdFingerprintGenerator.GetMorganGenerator(radius=radius, fpSize=nbits)
-        for v in active_nucleosides.values():
+        for v in nucleosides.active_nucleosides.values():
             m = Chem.MolFromSmiles(v.smiles)
             if m is None:
                 m = Chem.MolFromSmiles(v.smiles, sanitize=False)
