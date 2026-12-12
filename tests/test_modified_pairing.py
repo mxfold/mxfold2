@@ -44,8 +44,37 @@ class ModifiedPairingTest(unittest.TestCase):
                 allowed = (a+b).upper() in {"AU", "UA", "GC", "CG", "GU", "UG"}
                 self.assertEqual(endpoints(m, p, a, b)[1] == "(....)", allowed, a+b)
 
+    def test_stem_specificity(self):
+        # Each family inherits the parent rule unless its pairing face differs
+        # or the stem model deliberately excludes it.
+        parent_pairs = {"A": "U", "C": "G", "G": "CU", "U": "AG"}
+        families = {
+            "IШ": ("A", "CU"),         # I and Im
+            "ѢœOξ": ("A", ""),         # N1-methylated A or I
+            "ζη": ("A", ""),           # N6,N6-dimethyl-A
+            "6eE[ÿ«≡√≈": ("A", ""),    # t6A and carbamoyl relatives
+            "Щμβ": ("C", ""),          # m3C and N4,N4-dimethyl-C
+            "}¿": ("C", ""),           # lysidine and agmatidine
+            "Kε": ("G", ""),           # m1G and m1Gm
+            "WYy¥šΩ†€⇑∑⊆⊇": ("G", ""),  # wyosine family
+            "R|∠": ("G", "U"),         # N2,N2-dimethyl-G
+            "δσƑXÞαÐ": ("U", ""),      # N3 substituents
+            "Dρ": ("U", ""),           # dihydrouridines
+            "ΓΔfh": ("U", "G"),        # S-geranylated 2-thiouridines
+        }
+        exceptions = {c: rule for codes, rule in families.items() for c in codes}
+        for db, overrides in (
+            (nuc.modomics_nucleosides, exceptions),
+            (nuc.supported_nucleosides, {"I": ("A", "CU"), "D": ("U", "")}),
+        ):
+            self.assertLessEqual(overrides.keys(), db.keys())
+            for code, base in db.items():
+                expected = overrides.get(code, (base.origin, parent_pairs[base.origin]))
+                self.assertEqual((base.origin, base.pairedwith), expected, base.description)
+
     def test_single_modification_obeys_dictionary(self):
-        for cls in (RNAFold, LinFoldV):
+        for cls, vienna in product((RNAFold, LinFoldV), (False, True)):
+            nuc.set_active_nucleosides(vienna)
             m = cls(use_extended_vocab=True)
             p = params(m)
             for x, base in nuc.active_nucleosides.items():
@@ -78,6 +107,9 @@ class ModifiedPairingTest(unittest.TestCase):
         for cls in (RNAFold, LinFoldV):
             m = cls(use_fp=True)
             for a, b, expected in (("Ѣ", "U", "......"), ("Ж", "U", "(....)"),
+                                   ("A", "Ѣ", "......"), ("Ѣ", "G", "......"),
+                                   ("I", "A", "......"), ("I", "U", "(....)"),
+                                   ("U", "P", "......"), ("P", "P", "......"),
                                    ("l", "C", "......"), ("L", "C", "(....)")):
                 _, db = fold(m, a + "AAAA" + b, params(m), [0.] * 6, [0, 6, 0, 0, 0, 0, 1])
                 self.assertEqual(db, expected, (cls, a, b))
@@ -97,7 +129,7 @@ class ModifiedPairingTest(unittest.TestCase):
                 m.score_mismatch_hairpin[i].fill_(2 ** i)
             # I-C uses AU and GC, C-I uses CG and UA. GU keeps its own type.
             for a, b, types in [("I", "C", (5, 2)), ("C", "I", (1, 6)),
-                                ("P", "U", (6, 5)), ("L", "U", (3,)),
+                                ("P", "G", (4,)), ("L", "U", (3,)),
                                 ("Ж", "P", (5,))]:
                 p = params(m)
                 score, db = endpoints(m, p, a, b)
