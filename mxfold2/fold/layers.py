@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any, Optional
 
 import numpy as np
@@ -9,6 +10,16 @@ import torch.nn.functional as F
 
 from .embedding import OneHotEmbedding, SparseEmbedding
 from .transformer import TransformerLayer
+from .attention import local_self_attention
+from .precision import cpu_matrix_dtype_name, cpu_half_conv2d, cpu_half_linear
+from .banded import (band_indices, banded_pairs,
+                     transpose_band, banded_conv2d, banded_group_norm)
+
+# Bound copies needed to flatten non-contiguous pairs for the final layers.
+_PAIR_TILE_CELLS = 65536
+# Small single-sample CPU convolutions can switch kernels when splitting
+# directions. Keep their original batch shape to avoid FP16 rounding drift.
+_DENSE_CPU_MIN_CELLS = 4096
 
 
 def drop_path(x: torch.Tensor, survival_prob: float, training: bool) -> torch.Tensor:
@@ -32,7 +43,7 @@ def drop_path(x: torch.Tensor, survival_prob: float, training: bool) -> torch.Te
 
     batch_size = x.shape[0]
     random_tensor = torch.rand(batch_size, *([1] * (x.dim() - 1)), device=x.device, dtype=x.dtype)
-    binary_mask = (random_tensor < survival_prob).float()
+    binary_mask = (random_tensor < survival_prob).to(x.dtype)
     return x * binary_mask / survival_prob  # Scale to maintain expected value
 
 
@@ -126,7 +137,7 @@ class CNNLSTMEncoder(nn.Module):
             self.att = nn.MultiheadAttention(self.n_out, num_att, dropout=effective_lstm_dropout)
 
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor: # (B, n_in, N)
+    def forward(self, x: torch.Tensor, max_pair_distance: int | None = None) -> torch.Tensor: # (B, n_in, N)
         if self.conv is not None:
             x = self.conv(x) # (B, C, N)
         x = torch.transpose(x, 1, 2) # (B, N, C)
@@ -139,7 +150,10 @@ class CNNLSTMEncoder(nn.Module):
 
         if self.att is not None:
             x = torch.transpose(x, 0, 1)
-            x_a, _ = self.att(x, x, x)
+            if max_pair_distance is not None and max_pair_distance < x.shape[0] - 1:
+                x_a = local_self_attention(self.att, x, max_pair_distance)
+            else:
+                x_a, _ = self.att(x, x, x)
             x = x + x_a
             x = torch.transpose(x, 0, 1)
 
@@ -151,10 +165,39 @@ class Transform2D(nn.Module):
         super(Transform2D, self).__init__()
         self.join = join
 
+    def dense_triangle(self, left, right, lower, diag):
+        """Build one writable CNN input without an intermediate NHWC map."""
+        b, n, c = left.shape
+        left = left.transpose(1, 2).unsqueeze(-1)
+        right = right.transpose(1, 2).unsqueeze(-2)
+        if self.join == 'cat':
+            x = left.new_empty(b, 2*c, n, n)
+            x[:, :c].copy_(left)
+            x[:, c:].copy_(right)
+        elif self.join == 'add':
+            x = left + right
+        elif self.join == 'mul':
+            x = left * right
+        else:
+            raise ValueError(f'Unsupported pair join: {self.join}')
+        return x.tril_(-1) if lower else x.triu_(diag)
 
-    def forward(self, x_l: torch.Tensor, x_r: torch.Tensor) -> torch.Tensor:
+
+    def forward(self, x_l: torch.Tensor, x_r: torch.Tensor,
+                max_pair_distance: int | None = None) -> torch.Tensor:
         assert(x_l.shape == x_r.shape)
         B, N, C = x_l.shape
+        if max_pair_distance is not None and max_pair_distance < N - 1:
+            x_l, x_r, valid = banded_pairs(x_l, x_r, max_pair_distance)
+            if self.join == 'cat':
+                x = torch.cat((x_l, x_r), dim=3)
+            elif self.join == 'add':
+                x = x_l + x_r
+            elif self.join == 'mul':
+                x = x_l * x_r
+            else:
+                raise RuntimeError('not implemented')
+            return x.masked_fill(~valid[None, :, :, None], 0)
         x_l = x_l.view(B, N, 1, C).expand(B, N, N, C)
         x_r = x_r.view(B, 1, N, C).expand(B, N, N, C)
         if self.join=='cat':
@@ -179,13 +222,16 @@ class PairedLayer(nn.Module):
             exclude_diag: bool = True, resnet: bool = True,
             paired_opt: str = "0_1_1",
             resnet_every_n: int = 1,
-            stochastic_depth_probs: tuple[float, ...] | None = None) -> None:
+            stochastic_depth_probs: tuple[float, ...] | None = None,
+            checkpoint_pair_cnn: bool = False) -> None:
         super(PairedLayer, self).__init__()
 
         self.resnet = resnet
         self.resnet_every_n = resnet_every_n
         self.stochastic_depth_probs = stochastic_depth_probs
         self.exclude_diag = exclude_diag
+        self.paired_opt = paired_opt
+        self.checkpoint_pair_cnn = checkpoint_pair_cnn
         while len(filters) > len(ksize):
             ksize = tuple(ksize) + (ksize[-1],)
 
@@ -210,85 +256,152 @@ class PairedLayer(nn.Module):
         fc += [ nn.Linear(n_in, n_out) ]
         self.fc = nn.Sequential(*fc)
 
-        self.forward = getattr(self, f'forward_{paired_opt}')
+        if paired_opt not in ('0_1_1', 'symmetric', 'fixed'):
+            raise ValueError(f'Unknown paired_opt: {paired_opt}')
 
+    def _conv_block(self, x, block, reuse=False):
+        if x.device.type == 'cpu' and x.dtype == torch.float16:
+            y = cpu_half_conv2d(x, block[0].weight, block[0].bias, block[0].padding)
+        elif reuse:
+            y = block[0](x)
+        else:
+            return block(x)
+        y = block[1](y)
+        if reuse:
+            return F.celu_(y, alpha=block[2].alpha)
+        return block[3](block[2](y))
 
-    def forward_0_1_1(self, x: torch.Tensor) -> torch.Tensor:
-        diag = 1 if self.exclude_diag else 0
-        B, N, _, C = x.shape
+    def _forward_fc(self, x):
+        for layer in self.fc:
+            if x.device.type == 'cpu' and x.dtype == torch.float16 and isinstance(layer, nn.Linear):
+                x = cpu_half_linear(x, layer)
+            else:
+                x = layer(x)
+        return x
+
+    def forward_banded(self, x: torch.Tensor, distance: int) -> torch.Tensor:
+        """Run the existing pair head without allocating square feature maps."""
+        batch, length, width, _ = x.shape
+        _, _, valid = band_indices(length, distance, x.device)
+        offsets = torch.arange(-distance, distance + 1, device=x.device)
+        diag = 1 if self.exclude_diag or self.paired_opt == 'symmetric' else 0
+        upper = (offsets >= diag)[None, None, None, :]
+        lower = (offsets < 0)[None, None, None, :]
+        mask = valid[None, None, :, :]
         x = x.permute(0, 3, 1, 2)
-        x_u = torch.triu(x.view(B*C, N, N), diagonal=diag).view(B, C, N, N)
-        x_l = torch.tril(x.view(B*C, N, N), diagonal=-1).view(B, C, N, N)
-        x = torch.cat((x_u, x_l), dim=0).view(B*2, C, N, N)
+        if self.paired_opt == 'symmetric':
+            x = x.masked_fill(~upper, 0)
+        else:
+            x = torch.cat((x.masked_fill(~upper, 0),
+                           x.masked_fill(~lower, 0)), dim=0)
         x_skip = None
         for i, conv in enumerate(self.conv):
             if i % self.resnet_every_n == 0:
                 x_skip = x
-            x_a = conv(x)
-            if self.resnet and (i + 1) % self.resnet_every_n == 0 and x_skip.shape[1] == x_a.shape[1]:
-                # Apply stochastic depth to residual
+            x_a = banded_conv2d(x, conv[0])
+            x_a = banded_group_norm(x_a, valid, conv[1])
+            x_a = conv[3](conv[2](x_a)).masked_fill(~mask, 0)
+            if (self.resnet and (i + 1) % self.resnet_every_n == 0
+                    and x_skip.shape[1] == x_a.shape[1]):
                 if self.stochastic_depth_probs is not None and i < len(self.stochastic_depth_probs):
                     x_a = drop_path(x_a, self.stochastic_depth_probs[i], self.training)
                 x = x_skip + x_a
             else:
                 x = x_a
-        x_u, x_l = torch.split(x, B, dim=0) # (B, n_out, N, N) * 2
-        x_u = torch.triu(x_u.view(B, -1, N, N), diagonal=diag)
-        x_l = torch.tril(x_u.view(B, -1, N, N), diagonal=-1)
-        x = x_u + x_l # (B, n_out, N, N)
-        x = x.permute(0, 2, 3, 1).view(B*N*N, -1)
-        x = self.fc(x)
-        return x.view(B, N, N, -1) # (B, N, N, n_out)
+        if self.paired_opt == 'symmetric':
+            x = x.masked_fill(~upper, 0)
+            x = x + transpose_band(x, distance)
+        else:
+            x_u, x_l = x.split(batch, dim=0)
+            x = x_u.masked_fill(~upper, 0)
+            if self.paired_opt == 'fixed':
+                x = x + x_l.masked_fill(~lower, 0)
+            # Preserve the legacy 0_1_1 head, which discards its lower half.
+        x = x.permute(0, 2, 3, 1).reshape(batch * length * width, -1)
+        x = self._forward_fc(x).reshape(batch, length, width, -1)
+        return x.masked_fill(~valid[None, :, :, None], 0)
 
-    def forward_fixed(self, x: torch.Tensor) -> torch.Tensor:
-        diag = 1 if self.exclude_diag else 0
-        B, N, _, C = x.shape
-        x = x.permute(0, 3, 1, 2)
-        x_u = torch.triu(x.view(B*C, N, N), diagonal=diag).view(B, C, N, N)
-        x_l = torch.tril(x.view(B*C, N, N), diagonal=-1).view(B, C, N, N)
-        x = torch.cat((x_u, x_l), dim=0).view(B*2, C, N, N)
-        x_skip = None
-        for i, conv in enumerate(self.conv):
-            if i % self.resnet_every_n == 0:
-                x_skip = x
-            x_a = conv(x)
-            if self.resnet and (i + 1) % self.resnet_every_n == 0 and x_skip.shape[1] == x_a.shape[1]:
-                # Apply stochastic depth to residual
-                if self.stochastic_depth_probs is not None and i < len(self.stochastic_depth_probs):
-                    x_a = drop_path(x_a, self.stochastic_depth_probs[i], self.training)
-                x = x_skip + x_a
-            else:
-                x = x_a
-        x_u, x_l = torch.split(x, B, dim=0) # (B, n_out, N, N) * 2
-        x_u = torch.triu(x_u.view(B, -1, N, N), diagonal=diag)
-        x_l = torch.tril(x_l.view(B, -1, N, N), diagonal=-1)
-        x = x_u + x_l # (B, n_out, N, N)
-        x = x.permute(0, 2, 3, 1).view(B*N*N, -1)
-        x = self.fc(x)
-        return x.view(B, N, N, -1) # (B, N, N, n_out)
 
-    def forward_symmetric(self, x: torch.Tensor) -> torch.Tensor:
-        B, N, _, C = x.shape
-        x = x.permute(0, 3, 1, 2)
-        x = torch.triu(x.view(B*C, N, N), diagonal=1).view(B, C, N, N)
-        x_skip = None
-        for i, conv in enumerate(self.conv):
-            if i % self.resnet_every_n == 0:
-                x_skip = x
-            x_a = conv(x)
-            if self.resnet and (i + 1) % self.resnet_every_n == 0 and x_skip.shape[1] == x_a.shape[1]:
-                # Apply stochastic depth to residual
-                if self.stochastic_depth_probs is not None and i < len(self.stochastic_depth_probs):
-                    x_a = drop_path(x_a, self.stochastic_depth_probs[i], self.training)
-                x = x_skip + x_a
+    def _dense_cnn(self, x, reuse=False):
+        # A direction is one GroupNorm sample. Keep all spatial coordinates
+        # through the last residual, including the initially masked triangle.
+        skip = None
+        for i, block in enumerate(self.conv):
+            if self.resnet and i % self.resnet_every_n == 0:
+                skip = x
+            if self.checkpoint_pair_cnn and torch.is_grad_enabled():
+                from torch.utils.checkpoint import checkpoint
+                x = checkpoint(self._conv_block, x, block, use_reentrant=False)
             else:
-                x = x_a
-        x_u = torch.triu(x, diagonal=1)
-        x_l = torch.transpose(x_u, 2, 3)
-        x = x_u + x_l # (B, C, N, N)
-        x = x.permute(0, 2, 3, 1).view(B*N*N, -1)
-        x = self.fc(x)
-        return x.view(B, N, N, -1) # (B, N, N, n_out)
+                x = self._conv_block(x, block, reuse)
+            if skip is not None and (i + 1) % self.resnet_every_n == 0:
+                if skip.shape[1] == x.shape[1]:
+                    if self.stochastic_depth_probs is not None and i < len(self.stochastic_depth_probs):
+                        x = drop_path(x, self.stochastic_depth_probs[i], self.training)
+                    x = x.add_(skip) if reuse and x.dtype == skip.dtype else skip + x
+                skip = None
+        return x
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Dense training and direct calls with preassembled pair features."""
+        b, n = x.shape[:2]
+        diag = int(self.exclude_diag or self.paired_opt == 'symmetric')
+        x = x.permute(0, 3, 1, 2)
+        if self.paired_opt == 'symmetric':
+            x = x.triu(1)
+        else:
+            # Preserve both samples during training, including Dropout RNG.
+            x = torch.cat((x.triu(diag), x.tril(-1)))
+        x = self._dense_cnn(x)
+        upper = x[:b].triu(diag)
+        if self.paired_opt == 'fixed':
+            upper = upper + x[b:].tril(-1)
+        elif self.paired_opt == 'symmetric':
+            upper = upper + upper.transpose(2, 3)
+        # The legacy 0_1_1 head discards the entire lower branch.
+        x = upper.permute(0, 2, 3, 1).reshape(b*n*n, -1)
+        return self._forward_fc(x).view(b, n, n, -1)
+
+    def infer_dense(self, transform, left, right):
+        """Compute dense pair scores without overlapping two CNN directions."""
+        b, n = left.shape[:2]
+        diag = int(self.exclude_diag or self.paired_opt == 'symmetric')
+        step = max(1, _PAIR_TILE_CELLS // (b*n))
+        output = None
+        for lower in ((False, True) if self.paired_opt == 'fixed' else (False,)):
+            x = self._dense_cnn(transform.dense_triangle(left, right, lower, diag), reuse=True)
+            if lower:
+                x.tril_(-1)
+            else:
+                x.triu_(diag)
+            for start in range(0, n, step):
+                end = min(start + step, n)
+                rows = slice(start, end)
+                cols = slice(0, end) if lower else slice(start, n)
+                tile = x[:, :, rows, cols].permute(0, 2, 3, 1)
+                scores = self._forward_fc(tile.reshape(-1, x.shape[1]))
+                scores = scores.view(*tile.shape[:3], -1)
+                if output is None:
+                    output = scores.new_empty(b, n, n, scores.shape[-1])
+                    if self.paired_opt == '0_1_1' and step < n:
+                        # The discarded triangle still receives FC(0), including biases.
+                        output.copy_(self._forward_fc(x.new_zeros(1, x.shape[1])))
+                if lower:
+                    output[:, rows, :start].copy_(scores[:, :, :start])
+                else:
+                    output[:, rows, cols].copy_(scores)
+                    if self.paired_opt == 'symmetric':
+                        # Mirror after FC. Diagonal cells must retain FC(0).
+                        output[:, end:, rows].copy_(scores[:, :, end-start:].transpose(1, 2))
+                if lower or self.paired_opt == 'symmetric':
+                    # Only the diagonal tile overlaps the two triangles.
+                    square = output[:, rows, rows]
+                    values = scores[:, :, start:] if lower else square.transpose(1, 2)
+                    mask = torch.ones(end-start, end-start, device=x.device, dtype=torch.bool).tril_(-1)
+                    square.copy_(torch.where(mask[..., None], values, square))
+                del tile, scores
+            del x
+        return output
 
 
 class UnpairedLayer(nn.Module):
@@ -407,6 +520,8 @@ class NeuralNet(nn.Module):
             num_transformer_layers: int = 0, num_transformer_hidden_units: int = 2048,
             num_transformer_att: int = 8,
             no_split_lr: bool = False, pair_join: str = 'cat',
+            max_pair_distance: int | None = None,
+            cpu_matrix_dtype: str = 'float32',
             num_paired_filters: tuple[int, ...] = (),
             paired_filter_size: tuple[int, ...] = (),
             num_hidden_units: tuple[int, ...] = (32,),
@@ -420,12 +535,19 @@ class NeuralNet(nn.Module):
             exclude_diag: bool = True,
             n_out_paired_layers: int = 0, n_out_unpaired_layers: int = 0,
             resnet_every_n: int = 1,
+            checkpoint_pair_cnn: bool = False,
+            full_matrix_max_length: int | None = None,
             **kwargs) -> None:
 
         super(NeuralNet, self).__init__()
 
         self.no_split_lr = no_split_lr
         self.pair_join = pair_join
+        if max_pair_distance is not None and max_pair_distance < 0:
+            raise ValueError('max_pair_distance must be non-negative or None')
+        self.max_pair_distance = max_pair_distance
+        self.full_matrix_max_length = full_matrix_max_length
+        self.cpu_matrix_dtype = cpu_matrix_dtype
         self.embedding = OneHotEmbedding() if embed_size == 0 else SparseEmbedding(embed_size)
         n_in = self.embedding.n_out
 
@@ -466,6 +588,7 @@ class NeuralNet(nn.Module):
                                     fc_dropout_rate=fc_dropout_rate,
                                     paired_opt=kwargs['paired_opt'],
                                     resnet_every_n=resnet_every_n,
+                                    checkpoint_pair_cnn=checkpoint_pair_cnn,
                                     stochastic_depth_probs=sd_2d_probs)
             if n_out_unpaired_layers > 0:
                 self.fc_unpaired = UnpairedLayer(n_in, n_out_unpaired_layers,
@@ -482,55 +605,107 @@ class NeuralNet(nn.Module):
             self.bilinear = nn.Bilinear(n_in_paired, n_in_paired, n_out_paired_layers)
             self.linear = nn.Linear(n_in, n_out_unpaired_layers)
 
-    def forward(self, seq: list[str]):
-        """構造予測用: 従来通り (score_paired, score_unpaired) を返す"""
-        device = next(self.parameters()).device
-        x_embed = self.embedding(['0' + s for s in seq]).to(device)
-        x_enc   = self.encoder(x_embed)
+    @property
+    def cpu_matrix_dtype(self):
+        return self._cpu_matrix_dtype
 
+    @cpu_matrix_dtype.setter
+    def cpu_matrix_dtype(self, value):
+        self._cpu_matrix_dtype = cpu_matrix_dtype_name(value)
+
+    def use_full_matrix(self, length):
+        return self.full_matrix_max_length is not None and length <= self.full_matrix_max_length
+
+    def pair_distance(self, length):
+        return None if self.use_full_matrix(length) else self.max_pair_distance
+
+    def _pair_scores(self, x_enc):
+        half_cpu = x_enc.device.type == 'cpu' and self.cpu_matrix_dtype == 'float16'
+        if half_cpu:
+            # Cast before expansion: never construct a full FP32 pair feature map.
+            x_enc = x_enc.to(torch.float16)
         if self.no_split_lr:
             x_l, x_r = x_enc, x_enc
         else:
             x_l = x_enc[:, :, 0::2]
             x_r = x_enc[:, :, 1::2]
-        x_r = x_r[:, :, torch.arange(x_r.shape[-1]-1, -1, -1)]
+        x_r = x_r.flip(-1)
 
-        if self.pair_join != 'bilinear':
-            x_lr = self.transform2d(x_l, x_r)
-            score_paired = self.fc_paired(x_lr)
-            score_unpaired = self.fc_unpaired(x_enc) if self.fc_unpaired is not None else None
-            return score_paired, score_unpaired
-        else:
+        distance = self.pair_distance(x_l.shape[1] - 1)
+        banded = distance is not None and distance < x_l.shape[1] - 1
+        infer_dense = not banded and not self.training and not torch.is_grad_enabled()
+        context = torch.autocast('cpu', dtype=torch.float16) if half_cpu else nullcontext()
+        with context:
+            if self.pair_join != 'bilinear':
+                small_cpu = (x_l.device.type == 'cpu' and x_l.shape[0] == 1
+                             and x_l.shape[1] ** 2 <= _DENSE_CPU_MIN_CELLS)
+                # A caller can re-enable individual Dropout layers for sampling.
+                if infer_dense and not small_cpu and not any(m.training for m in self.fc_paired.modules()):
+                    return self.fc_paired.infer_dense(self.transform2d, x_l, x_r)
+                x_lr = self.transform2d(x_l, x_r, distance)
+                if banded:
+                    return self.fc_paired.forward_banded(x_lr, distance)
+                return self.fc_paired(x_lr)
+            # Bilinear is not among CPU autocast's automatically cast operators.
+            if half_cpu:
+                def bilinear(left, right):
+                    return F.bilinear(left, right, self.bilinear.weight.to(torch.float16),
+                                      self.bilinear.bias.to(torch.float16))
+            else:
+                bilinear = self.bilinear
             B, N, C = x_l.shape
-            x_l = x_l.view(B, N, 1, C).expand(B, N, N, C).reshape(B*N*N, -1)
-            x_r = x_r.view(B, 1, N, C).expand(B, N, N, C).reshape(B*N*N, -1)
-            score_paired = self.bilinear(x_l, x_r).view(B, N, N, -1)
+            if banded:
+                x_l, x_r, valid = banded_pairs(x_l, x_r, distance)
+                return bilinear(x_l, x_r).masked_fill(
+                    ~valid[None, :, :, None], 0)
+            x_l = x_l.view(B, N, 1, C).expand(B, N, N, C)
+            x_r = x_r.view(B, 1, N, C).expand(B, N, N, C)
+            if infer_dense and B*N*N > _PAIR_TILE_CELLS:
+                step = max(1, _PAIR_TILE_CELLS // (B*N))
+                for start in range(0, N, step):
+                    rows = slice(start, start + step)
+                    tile = bilinear(x_l[:, rows].reshape(-1, C), x_r[:, rows].reshape(-1, C))
+                    if start == 0:
+                        output = tile.new_empty(B, N, N, tile.shape[-1])
+                    output[:, rows].copy_(tile.view(B, -1, N, tile.shape[-1]))
+                return output
+            return bilinear(x_l.reshape(B*N*N, -1), x_r.reshape(B*N*N, -1)).view(B, N, N, -1)
+
+    def forward(self, seq: list[str]):
+        """Return pair/unpaired scores; long sequences keep pair scores packed."""
+        device = next(self.parameters()).device
+        x_embed = self.embedding(['0' + s for s in seq]).to(device)
+        distance = self.pair_distance(x_embed.shape[-1] - 1)
+        x_enc = self.encoder(x_embed, max_pair_distance=distance)
+        score_paired = self._pair_scores(x_enc)
+        if self.pair_join == 'bilinear':
             score_unpaired = self.linear(x_enc)
-            return score_paired, score_unpaired
+        else:
+            score_unpaired = self.fc_unpaired(x_enc) if self.fc_unpaired is not None else None
+        banded = distance is not None and distance < x_enc.shape[1] - 1
+        if banded:
+            dtype = torch.float16 if self.cpu_matrix_dtype == 'float16' else score_paired.dtype
+            score_paired = score_paired.to(device='cpu', dtype=dtype)
+            if score_unpaired is not None:
+                score_unpaired = score_unpaired.to('cpu')
+        return score_paired, score_unpaired
 
     def extract_features(self, seq: list[str]):
         """SHAPE予測用の特徴をまとめて返す (x_embed, x_enc, agg_2d)"""
         device = next(self.parameters()).device
         x_embed = self.embedding(['0' + s for s in seq]).to(device)
-        x_enc   = self.encoder(x_embed)
+        distance = self.pair_distance(x_embed.shape[-1] - 1)
+        x_enc = self.encoder(x_embed, max_pair_distance=distance)
 
-        if self.no_split_lr:
-            x_l, x_r = x_enc, x_enc
+        score_paired = self._pair_scores(x_enc)
+        banded = distance is not None and distance < x_enc.shape[1] - 1
+        if banded:
+            # Same mean as the CPU square scores, including zero distant cells.
+            accumulation = torch.float32 if score_paired.dtype == torch.float16 else score_paired.dtype
+            agg_2d = score_paired.sum(dim=2, dtype=accumulation) / x_enc.shape[1]
         else:
-            x_l = x_enc[:, :, 0::2]
-            x_r = x_enc[:, :, 1::2]
-        x_r = x_r[:, :, torch.arange(x_r.shape[-1]-1, -1, -1)]
-
-        if self.pair_join != 'bilinear':
-            x_lr = self.transform2d(x_l, x_r)
-            score_paired = self.fc_paired(x_lr)
-            agg_2d = score_paired.mean(dim=2)
-        else:
-            B, N, C = x_l.shape
-            x_l = x_l.view(B, N, 1, C).expand(B, N, N, C).reshape(B*N*N, -1)
-            x_r = x_r.view(B, 1, N, C).expand(B, N, N, C).reshape(B*N*N, -1)
-            score_paired = self.bilinear(x_l, x_r).view(B, N, N, -1)
-            agg_2d = score_paired.mean(dim=2)
+            accumulation = torch.float32 if score_paired.dtype == torch.float16 else score_paired.dtype
+            agg_2d = score_paired.mean(dim=2, dtype=accumulation)
 
         return x_embed, x_enc, agg_2d
     
@@ -556,6 +731,7 @@ class NeuralNet1D(nn.Module):
             num_lstm_layers: int = 0, num_lstm_units: int = 0, num_att: int = 0,
             num_transformer_layers: int = 0, num_transformer_hidden_units: int = 2048,
             num_transformer_att: int = 8,
+            max_pair_distance: int | None = None,
             num_hidden_units: tuple[int, ...] = (32,),
             dropout_rate: float = 0.0,
             dropout_rate_1d_cnn: float | None = None,
@@ -568,6 +744,9 @@ class NeuralNet1D(nn.Module):
 
         super(NeuralNet1D, self).__init__()
 
+        if max_pair_distance is not None and max_pair_distance < 0:
+            raise ValueError('max_pair_distance must be non-negative or None')
+        self.max_pair_distance = max_pair_distance
         self.embedding = OneHotEmbedding() if embed_size == 0 else SparseEmbedding(embed_size)
         n_in = self.embedding.n_out
 
@@ -591,7 +770,7 @@ class NeuralNet1D(nn.Module):
         device = next(self.parameters()).device
         x: torch.Tensor
         x = self.embedding(['0' + s for s in seq]).to(device) # (B, 4, N)
-        x = self.encoder(x)
+        x = self.encoder(x, max_pair_distance=self.max_pair_distance)
         if self.fc is not None:
             x = self.fc(x)
         return x

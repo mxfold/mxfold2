@@ -4,6 +4,7 @@
 #include <vector>
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
+#include "pair_matrix.h"
 
 class PositionalNearestNeighbor
 {
@@ -39,27 +40,27 @@ class PositionalNearestNeighbor
         void count_external_unpaired(size_t i, size_t j, ScoreType v);
 
     private:
-        ParamType<2> score_basepair_;
-        CountType<2> count_basepair_;
-        ParamType<2> score_helix_stacking_;
-        CountType<2> count_helix_stacking_;
-        ParamType<2> score_mismatch_external_;
-        CountType<2> count_mismatch_external_;
-        ParamType<2> score_mismatch_hairpin_;
-        CountType<2> count_mismatch_hairpin_;
-        ParamType<2> score_mismatch_internal_;
-        CountType<2> count_mismatch_internal_;
-        ParamType<2> score_mismatch_multi_;
-        CountType<2> count_mismatch_multi_;
+        PairScoreMatrix score_basepair_;
+        PairCountMatrix count_basepair_;
+        PairScoreMatrix score_helix_stacking_;
+        PairCountMatrix count_helix_stacking_;
+        PairScoreMatrix score_mismatch_external_;
+        PairCountMatrix count_mismatch_external_;
+        PairScoreMatrix score_mismatch_hairpin_;
+        PairCountMatrix count_mismatch_hairpin_;
+        PairScoreMatrix score_mismatch_internal_;
+        PairCountMatrix count_mismatch_internal_;
+        PairScoreMatrix score_mismatch_multi_;
+        PairCountMatrix count_mismatch_multi_;
 
-        ParamType<2> score_base_hairpin_;
-        CountType<2> count_base_hairpin_;
-        ParamType<2> score_base_internal_;
-        CountType<2> count_base_internal_;
-        ParamType<2> score_base_multi_;
-        CountType<2> count_base_multi_;
-        ParamType<2> score_base_external_;
-        CountType<2> count_base_external_;
+        PairScoreMatrix score_base_hairpin_;
+        PairCountMatrix count_base_hairpin_;
+        PairScoreMatrix score_base_internal_;
+        PairCountMatrix count_base_internal_;
+        PairScoreMatrix score_base_multi_;
+        PairCountMatrix count_base_multi_;
+        PairScoreMatrix score_base_external_;
+        PairCountMatrix count_base_external_;
 
         ParamType<1> score_hairpin_length_;
         CountType<1> count_hairpin_length_;

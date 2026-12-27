@@ -127,8 +127,8 @@ class MixedFold(AbstractFold):
 
     def make_param_on_cpu(self, param: dict[str, Any]) -> dict[str, Any]:
         param_on_cpu = {
-            'turner': {k: v.to("cpu").to(torch.float32) for k, v in param['turner'].items() },
-            'positional': {k: v.to("cpu").to(torch.float32) for k, v in param['positional'].items() },
+            'turner': self.copy_param_to_cpu(param['turner']),
+            'positional': self.copy_param_to_cpu(param['positional']),
             'weight_score_turner': self._score_weight_turner,
             'weight_score_positional': self._score_weight_positional,
             'weight_count_turner': self._count_weight_turner,

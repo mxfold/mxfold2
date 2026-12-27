@@ -103,11 +103,12 @@ class _DetachedImplicitMLE(torch.autograd.Function):
     def backward(ctx, grad_output: torch.Tensor):
         artificial = []
         for difference in ctx.saved_tensors:
+            gradient = grad_output.to(difference.device)
             if grad_output.dim() == 0:
-                artificial.append(difference * grad_output)
+                artificial.append(difference * gradient)
             else:
                 shape = [grad_output.shape[0]] + [1] * (difference.dim() - 1)
-                artificial.append(difference * grad_output.view(*shape))
+                artificial.append(difference * gradient.view(*shape))
         return (None,) + tuple(artificial) + (None,) * ctx.n_pred
 
 
@@ -123,11 +124,12 @@ class _PassthroughImplicitMLE(torch.autograd.Function):
     def backward(ctx, grad_output: torch.Tensor):
         artificial = []
         for difference in ctx.saved_tensors:
+            gradient = grad_output.to(difference.device)
             if grad_output.dim() == 0:
-                artificial.append(difference * grad_output)
+                artificial.append(difference * gradient)
             else:
                 shape = [grad_output.shape[0]] + [1] * (difference.dim() - 1)
-                artificial.append(difference * grad_output.view(*shape))
+                artificial.append(difference * gradient.view(*shape))
         return (grad_output,) + tuple(artificial) + (None,) * ctx.n_pred
 
 

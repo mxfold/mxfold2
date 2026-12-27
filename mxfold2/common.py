@@ -37,6 +37,18 @@ class Common:
                 return torch.device("cpu"), "cpu"
 
     def build_model(self, args: Namespace) -> tuple[AbstractFold, dict[str, Any]]:
+        cutoff = getattr(args, 'full_matrix_max_length', None)
+        if args.fold == 'Auto':
+            if args.model not in ('Mix', 'Positional'):
+                raise ValueError('--fold Auto supports Mix and Positional')
+            if args.max_pair_distance is None or args.beam_size <= 0:
+                raise ValueError('--fold Auto requires --max-pair-distance and a positive --beam-size')
+            if cutoff is None:
+                cutoff = min(args.beam_size, args.max_pair_distance)
+            if cutoff < 0:
+                raise ValueError('--full-matrix-max-length must be non-negative')
+        elif cutoff is not None:
+            raise ValueError('--full-matrix-max-length requires --fold Auto')
         if args.model == 'Turner':
             if args.fold == 'Zuker':
                 from .fold.rnafold import RNAFold
@@ -100,6 +112,9 @@ class Common:
             'num_att': args.num_att,
             'pair_join': args.pair_join,
             'no_split_lr': args.no_split_lr,
+            'max_pair_distance': getattr(args, 'max_pair_distance', None),
+            'cpu_matrix_dtype': getattr(args, 'cpu_matrix_dtype', 'float32'),
+            'checkpoint_pair_cnn': getattr(args, 'checkpoint_pair_cnn', False),
             #'bl_size': args.bl_size,
             'paired_opt': args.paired_opt,
             'mix_type': args.mix_type,
@@ -109,13 +124,15 @@ class Common:
             'resnet_every_n': args.resnet_every_n,
         }
 
+        if args.fold == 'Auto':
+            config['full_matrix_max_length'] = cutoff
         model = None
         if args.model == 'Positional':
             if args.fold == 'Zuker':
                 from .fold.zuker import ZukerFold
                 model = ZukerFold(**config)
 
-            elif args.fold == 'LinFold' or args.fold == 'LinearFold':
+            elif args.fold in ('LinFold', 'LinearFold', 'Auto'):
                 from .fold.linfold import LinFold
                 model = LinFold(beam_size=args.beam_size, **config)
 
@@ -125,7 +142,7 @@ class Common:
                 from .fold.mix import MixedFold
                 model = MixedFold(init_param=param_turner2004, **config)
 
-            elif args.fold == 'LinFold' or args.fold == 'LinearFold':
+            elif args.fold in ('LinFold', 'LinearFold', 'Auto'):
                 from .fold.mix_linfold import MixedLinFold
                 model = MixedLinFold(init_param=param_turner2004, beam_size=args.beam_size, **config)
 
@@ -172,13 +189,18 @@ class Common:
         if model is None:
             raise(RuntimeError(f'not implemented: model={args.model}, fold={args.fold}'))
 
+        if args.fold == 'Auto':
+            config.update(fold=args.fold, beam_size=args.beam_size)
         return model, config
 
     @classmethod
     def add_fold_args(cls, subparser):
         gparser = subparser.add_argument_group("Folding setting")
-        gparser.add_argument('--fold', choices=('Zuker', 'LinearFold', 'LinFold'), default='Zuker',
+        gparser.add_argument('--fold', choices=('Zuker', 'LinearFold', 'LinFold', 'Auto'), default='Zuker',
                             help="select folding algorithm (default: 'Zuker')")
+        gparser.add_argument('--full-matrix-max-length', type=int, metavar='L',
+                            help='Auto uses unrestricted Zuker through length L, then LinFold '
+                                 '(default: minimum of beam size and max pair distance)')
         gparser.add_argument('--max-helix-length', type=int, default=30, 
                         help='the maximum length of helices (default: 30)')
         gparser.add_argument('--beam-size', type=int, default=100,
@@ -245,6 +267,23 @@ class Common:
         gparser.add_argument('--pair-join', choices=('cat', 'add', 'mul', 'bilinear'), default='cat', 
                             help="how pairs of vectors are joined ('cat', 'add', 'mul', 'bilinear') (default: 'cat')")
         gparser.add_argument('--no-split-lr', default=False, action='store_true')
+        gparser.add_argument('--checkpoint-pair-cnn', action='store_true',
+                            help='recompute dense pair CNN blocks during backward to reduce training memory')
+        def pair_distance(value):
+            from argparse import ArgumentTypeError
+            distance = int(value)
+            if distance < 0:
+                raise ArgumentTypeError('max-pair-distance must be non-negative')
+            return distance
+
+        gparser.add_argument('--max-pair-distance', type=pair_distance, default=None, metavar='D',
+                            help='limit neural pair features and self-attention to |i-j| <= D; '
+                                 'Mix uses unweighted Turner outside D (default: unlimited)')
+        from .fold.precision import cpu_matrix_dtype_name
+        gparser.add_argument('--cpu-matrix-dtype', type=cpu_matrix_dtype_name,
+                            choices=('float32', 'float16'), default='float32',
+                            help='precision of CPU neural pair features, scores and counts; '
+                                 'weights and folding arithmetic stay float32 (default: float32)')
         # gparser.add_argument('--bl-size', type=int, default=4,
         #                 help='the input dimension of the bilinear layer of LinearFold model (default: 4)')
         gparser.add_argument('--paired-opt', choices=('0_1_1', 'fixed', 'symmetric'), default='symmetric')

@@ -33,7 +33,7 @@ class F1Loss(nn.Module):
             # grad_output shape: (batch,) or scalar
             # pred_counts[i], ref_counts[i] shape: (batch, features)
             grads = tuple(
-                grad_output.view(-1, 1) * (p - r)
+                grad_output.to(p.device).view(-1, 1) * (p - r)
                 for p, r in zip(pred_counts, ref_counts)
             )
             return (None, None) + (None,) * (num_counts * 2) + grads

@@ -8,6 +8,7 @@ import torch.nn as nn
 from mxfold2 import interface
 from mxfold2.fold.fold import AbstractFold
 from mxfold2.fold.layers import LengthLayer, NeuralNet
+from .banded import banded_interval_sum, mask_pair_padding
 
 
 class ZukerFold(AbstractFold):
@@ -85,23 +86,31 @@ class ZukerFold(AbstractFold):
 
     def make_param_helper(self, score_paired: torch.Tensor, score_unpaired: Optional[torch.Tensor],
                         score_lengths: dict[str, torch.Tensor], perturb: float, use_gumbel: bool = False) -> list[dict[str, Any]]:
-        device = next(self.parameters()).device
-        B, N, _, _ = score_paired.shape
+        device = score_paired.device
+        score_lengths = {k: p.to(device) for k, p in score_lengths.items()}
+        B, N, width, _ = score_paired.shape
+        distance = self.net.max_pair_distance
+        banded = distance is not None and distance < N - 1
 
         if perturb > 0.:
             if use_gumbel:
                 noise_paired = torch.distributions.Gumbel(0, 1).sample(score_paired.shape)
-                score_paired = score_paired + noise_paired.to(device) * perturb
+                score_paired = score_paired + noise_paired.to(device=device, dtype=score_paired.dtype) * perturb
                 if score_unpaired is not None:
                     noise_unpaired = torch.distributions.Gumbel(0, 1).sample(score_unpaired.shape)
-                    score_unpaired = score_unpaired + noise_unpaired.to(device) * perturb
+                    score_unpaired = score_unpaired + noise_unpaired.to(device=device, dtype=score_unpaired.dtype) * perturb
                     pass
             else:
-                score_paired = score_paired + torch.normal(0., perturb, size=score_paired.shape, device=device)
+                score_paired = score_paired + torch.normal(0., perturb, size=score_paired.shape, device=device, dtype=score_paired.dtype)
                 if score_unpaired is not None:
-                    score_unpaired = score_unpaired + torch.normal(0., perturb, size=score_unpaired.shape, device=device)
+                    score_unpaired = score_unpaired + torch.normal(0., perturb, size=score_unpaired.shape, device=device, dtype=score_unpaired.dtype)
+
+        if banded and perturb > 0.:
+            score_paired = mask_pair_padding(score_paired, distance)
 
         def unpair_interval(su: torch.Tensor) -> torch.Tensor:
+            if banded:
+                return banded_interval_sum(su, distance)
             su = su.view(B, 1, N)
             su = torch.bmm(torch.ones(B, N, 1).to(device), su)
             su = torch.bmm(torch.triu(su), torch.triu(torch.ones_like(su)))
@@ -111,7 +120,7 @@ class ZukerFold(AbstractFold):
             score_basepair = score_paired[:, :, :, 0] # (B, N, N)
             assert(score_unpaired is not None)
             score_unpaired = unpair_interval(score_unpaired)
-            score_helix_stacking = torch.zeros((B, N, N), device=device)
+            score_helix_stacking = score_paired.new_zeros((B, N, width))
             score_mismatch_external = score_helix_stacking
             score_mismatch_internal = score_helix_stacking
             score_mismatch_multi = score_helix_stacking
@@ -122,7 +131,7 @@ class ZukerFold(AbstractFold):
             score_base_external = score_unpaired
 
         elif self.model_type == "M":
-            score_basepair = torch.zeros((B, N, N), device=device)
+            score_basepair = score_paired.new_zeros((B, N, width))
             score_helix_stacking = score_paired[:, :, :, 0] # (B, N, N)
             score_mismatch_external = score_paired[:, :, :, 1] # (B, N, N)
             score_mismatch_internal = score_paired[:, :, :, 1] # (B, N, N)
@@ -136,7 +145,7 @@ class ZukerFold(AbstractFold):
             score_base_external = score_unpaired
 
         elif self.model_type == "L":
-            score_basepair = torch.zeros((B, N, N), device=device)
+            score_basepair = score_paired.new_zeros((B, N, width))
             score_helix_stacking = score_paired[:, :, :, 0] # (B, N, N)
             score_mismatch_external = score_paired[:, :, :, 1] # (B, N, N)
             score_mismatch_internal = score_paired[:, :, :, 2] # (B, N, N)
@@ -149,7 +158,7 @@ class ZukerFold(AbstractFold):
             score_base_external = unpair_interval(score_unpaired[:, :, 3])
 
         elif self.model_type == 'C':
-            score_basepair = torch.zeros((B, N, N), device=device)
+            score_basepair = score_paired.new_zeros((B, N, width))
             score_helix_stacking = score_paired[:, :, :, 0] # (B, N, N)
             score_mismatch_external = score_paired[:, :, :, 1] # (B, N, N)
             score_mismatch_internal = score_paired[:, :, :, 1] # (B, N, N)
@@ -162,9 +171,15 @@ class ZukerFold(AbstractFold):
             score_base_external = score_unpaired
 
         elif self.model_type == "4":
-            score_basepair = torch.zeros((B, N, N), device=device)
-            score_helix_stacking = torch.triu(score_paired[:, :, :, 0], diagonal=1) # (B, N, N)
-            score_mismatch = torch.triu(score_paired[:, :, :, 1], diagonal=1) + torch.tril(score_paired[:, :, :, 2], diagonal=-1)
+            score_basepair = score_paired.new_zeros((B, N, width))
+            if banded:
+                offsets = torch.arange(-distance, distance + 1, device=device)
+                score_helix_stacking = score_paired[:, :, :, 0].masked_fill(offsets <= 0, 0)
+                score_mismatch = (score_paired[:, :, :, 1].masked_fill(offsets <= 0, 0)
+                                  + score_paired[:, :, :, 2].masked_fill(offsets >= 0, 0))
+            else:
+                score_helix_stacking = torch.triu(score_paired[:, :, :, 0], diagonal=1)
+                score_mismatch = torch.triu(score_paired[:, :, :, 1], diagonal=1) + torch.tril(score_paired[:, :, :, 2], diagonal=-1)
             score_mismatch_external = score_mismatch # (B, N, N)
             score_mismatch_internal = score_mismatch # (B, N, N)
             score_mismatch_multi = score_mismatch # (B, N, N)
@@ -181,8 +196,8 @@ class ZukerFold(AbstractFold):
         if perturb > 0.:
             score_lengths = { f: p + torch.normal(0., perturb, size=p.shape, device=device) for f, p in score_lengths.items() }
 
-        score_additional = self.fc_additional
-        if perturb > 0. and type(score_additional) is nn.ParameterDict:
+        score_additional = {k: p.to(device) for k, p in self.fc_additional.items()}
+        if perturb > 0. and isinstance(self.fc_additional, nn.ParameterDict):
             score_additional = { f: p + torch.normal(0., perturb, size=p.shape, device=device) for f, p in score_additional.items() }
 
         param = [ { 
@@ -208,4 +223,12 @@ class ZukerFold(AbstractFold):
             'score_external_paired': score_additional['score_external_paired'],
         } for i in range(B) ]
 
+        if getattr(self.net, 'cpu_matrix_dtype', 'float32') == 'float16':
+            for p in param:
+                p['cpu_matrix_dtype'] = 'float16'
+        if distance is not None:
+            for p in param:
+                p['max_pair_distance'] = distance
+                if banded:
+                    p['pair_bandwidth'] = distance
         return param

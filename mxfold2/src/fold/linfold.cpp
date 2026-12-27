@@ -17,6 +17,16 @@ namespace {
     constexpr size_t PARALLEL_LOOP_THRESHOLD = 16;
     // Parallelization threshold for beam_prune (requires larger size)
     constexpr size_t BEAM_PRUNE_PARALLEL_THRESHOLD = 256;
+
+    // Missing outside scores belong to pruned states. Reading their beta
+    // with operator[] would reinsert them and expand future BPP rows.
+    template <class Row>
+    auto beta_or_pruned(const Row& row, u_int32_t key)
+    {
+        const auto it = row.find(key);
+        using Score = decltype(it->second.beta);
+        return it == row.end() ? std::numeric_limits<Score>::lowest() : it->second.beta;
+    }
 }
 
 template < typename P, typename S >
@@ -145,11 +155,18 @@ beam_prune(std::unordered_map<u_int32_t, State>& states, u_int32_t beam_size) ->
         v[idx] = {newscore, i};
     }
 
-    std::sort(std::begin(v), std::end(v), [](const auto& x, const auto& y) { return x.first > y.first; });
-    auto th = v[std::min<u_int32_t>(beam_size, v.size())-1].first;
-    for (const auto& [s, i] : v)
-        if (s < th)
-            states.erase(i);
+    // Keep at most beam_size states even when every score is tied.
+    // Select the top beam in expected O(candidate count), without sorting
+    // all queued candidates when many positions share the next partner.
+    auto cutoff = std::begin(v) + beam_size - 1;
+    std::nth_element(std::begin(v), cutoff, std::end(v), [](const auto& x, const auto& y) {
+        return x.first != y.first ? x.first > y.first : x.second < y.second;
+    });
+    auto th = cutoff->first;
+    for (size_t rank = beam_size; rank < v.size(); ++rank)
+        states.erase(v[rank].second);
+    if (states.bucket_count() > 2 * static_cast<size_t>(beam_size))
+        states.rehash(beam_size);
 
     return th;
 }
@@ -185,8 +202,10 @@ compute_viterbi(const std::string& seq, const Options& opts) -> ScoreType
     std::vector<ThreadLocalBuffers> tl_buffers(num_threads);
 
     Fv_[0].update_max(param_->score_external_zero(), TBType::F_START);
-    if (L>0) Fv_[1].update_max(param_->score_external_unpaired(1, 1), TBType::F_UNPAIRED);
-    if (L>1) Fv_[2].update_max(param_->score_external_unpaired(1, 2), TBType::F_UNPAIRED);
+    // The main recurrence skips j=1. Only seed all-unpaired prefixes
+    // when every position in the prefix may be unpaired.
+    for (u_int32_t j=1; j<=2 && j<=L && allow_unpaired_position[j]; ++j)
+        Fv_[j].update_max(param_->score_external_unpaired(1, j), TBType::F_UNPAIRED);
 
     for (auto j=1; j<=L; j++)
     {
@@ -1095,11 +1114,17 @@ beam_prune(std::unordered_map<u_int32_t, AlphaBeta>& states, u_int32_t beam_size
         v.emplace_back(newscore, i); 
     }
 
-    std::sort(std::begin(v), std::end(v), [](const auto& x, const auto& y) { return x.first > y.first; });
-    auto th = v[std::min<u_int32_t>(beam_size, v.size())-1].first;
-    for (const auto& [s, i] : v)
-        if (s < th)
-            states.erase(i);
+    // Select the top beam in expected O(candidate count), without sorting
+    // all queued candidates when many positions share the next partner.
+    auto cutoff = std::begin(v) + beam_size - 1;
+    std::nth_element(std::begin(v), cutoff, std::end(v), [](const auto& x, const auto& y) {
+        return x.first != y.first ? x.first > y.first : x.second < y.second;
+    });
+    auto th = cutoff->first;
+    for (size_t rank = beam_size; rank < v.size(); ++rank)
+        states.erase(v[rank].second);
+    if (states.bucket_count() > 2 * static_cast<size_t>(beam_size))
+        states.rehash(beam_size);
 
     return th;
 }
@@ -1127,8 +1152,8 @@ compute_inside(const std::string& seq, const Options& opts) -> ScoreType
     const auto [next_pair, allow_unpaired_range, allow_unpaired_position] = opts.make_constraint(seq /*, "acgu"s */);
 
     Fio_[0].alpha = logsumexp(Fio_[0].alpha, param_->score_external_zero());
-    if (L>0) Fio_[1].alpha = logsumexp(Fio_[1].alpha, param_->score_external_unpaired(1, 1));
-    if (L>1) Fio_[2].alpha = logsumexp(Fio_[2].alpha, param_->score_external_unpaired(1, 2));
+    for (u_int32_t j=1; j<=2 && j<=L && allow_unpaired_position[j]; ++j)
+        Fio_[j].alpha = logsumexp(Fio_[j].alpha, param_->score_external_unpaired(1, j));
 
     for (auto j=1; j<=L; j++)
     {
@@ -1231,7 +1256,7 @@ compute_inside(const std::string& seq, const Options& opts) -> ScoreType
                 // C -> ((( E ))) ; helix (= max_helix_length)
                 ScoreType lp = ScoreType(0.);
                 u_int32_t m;
-                for (auto m=2; m<=opts.max_helix; m++)
+                for (m=2; m<=opts.max_helix; m++)
                 {
                     if (i-(m-1)<1 || j+(m-1)>L || !opts.allow_paired(seq, i-(m-1), j+(m-1))) break;
                     lp += opts.additional_paired_score(i-(m-1), j+(m-1));
@@ -1385,7 +1410,7 @@ compute_outside(const std::string& seq, const Options& opts)
             if (j+1<=L && allow_unpaired_position[j+1])
             {
                 auto newscore = param_->score_multi_unpaired(j+1, j+1);
-                st.beta = logsumexp(st.beta, M1io_[j+1][i].beta + newscore); // TBType::M1_UNPAIRED
+                st.beta = logsumexp(st.beta, beta_or_pruned(M1io_[j+1], i) + newscore); // TBType::M1_UNPAIRED
             }
         }
 
@@ -1393,7 +1418,7 @@ compute_outside(const std::string& seq, const Options& opts)
         for (auto& [i, st]: M2io_[j])
         {
             // M1 -> M2
-            st.beta = logsumexp(st.beta, M1io_[j][i].beta); // TBType::M1_M2
+            st.beta = logsumexp(st.beta, beta_or_pruned(M1io_[j], i)); // TBType::M1_M2
 
             // M -> ... M2 ...
             for (auto p=i-1; p>=1 && (i-1)-(p+1)+1<=opts.max_internal && allow_unpaired_range[p]>=i; --p) // TODO: is opts.max_internal OK?
@@ -1402,7 +1427,7 @@ compute_outside(const std::string& seq, const Options& opts)
                 if (q>0 && allow_unpaired_range[j]>=q && opts.allow_paired(seq, p, q) /*&& ((i-1)-(p+1)+1)+((q-1)-(j+1)+1)<=opts.max_internal*/)
                 {
                     auto newscore = param_->score_multi_unpaired(p+1, i-1) + param_->score_multi_unpaired(j+1, q-1);
-                    st.beta = logsumexp(st.beta, Mio_[q][p].beta + newscore); // TBType::M_CLOSING
+                    st.beta = logsumexp(st.beta, beta_or_pruned(Mio_[q], p) + newscore); // TBType::M_CLOSING
                 }
             }
         }
@@ -1412,7 +1437,7 @@ compute_outside(const std::string& seq, const Options& opts)
         {
             // M1 -> C
             auto newscore = param_->score_multi_paired(i, j);
-            st.beta = logsumexp(st.beta, M1io_[j][i].beta + newscore); // TBType::M1_PAIRED
+            st.beta = logsumexp(st.beta, beta_or_pruned(M1io_[j], i) + newscore); // TBType::M1_PAIRED
 
             // M2 -> M1 C
             if (i-1>1 && !M1io_[i-1].empty()) 
@@ -1420,8 +1445,9 @@ compute_outside(const std::string& seq, const Options& opts)
                 auto M1_score = param_->score_multi_paired(i, j); // C -> M1
                 for (auto& [l, st_l]: M1io_[i-1])
                 {
-                    st.beta = logsumexp(st.beta, M2io_[j][l].beta + M1_score+st_l.alpha); // TBType::M2_BIFURCATION
-                    st_l.beta = logsumexp(st_l.beta, M2io_[j][l].beta + M1_score+st.alpha); // TBType::M2_BIFURCATION
+                    const auto beta = beta_or_pruned(M2io_[j], l);
+                    st.beta = logsumexp(st.beta, beta + M1_score + st_l.alpha); // TBType::M2_BIFURCATION
+                    st_l.beta = logsumexp(st_l.beta, beta + M1_score + st.alpha);
                 }
             }
             
@@ -1445,7 +1471,7 @@ compute_outside(const std::string& seq, const Options& opts)
                         if (opts.allow_paired(seq, p, q) && (i-p>1 || q-j>1))
                         {
                             auto newscore = param_->score_single_loop(p, q, i, j) + opts.additional_paired_score(p, q);
-                            st.beta = logsumexp(st.beta, Nio_[q][p].beta + newscore); // TBType::N_INTERNAL_LOOP
+                            st.beta = logsumexp(st.beta, beta_or_pruned(Nio_[q], p) + newscore); // TBType::N_INTERNAL_LOOP
                         }
                         q = next_pair[seq[p-1]][q];
                     }
@@ -1463,7 +1489,7 @@ compute_outside(const std::string& seq, const Options& opts)
                         if (opts.allow_paired(seq, p, q))
                         {
                             auto newscore = param_->score_single_loop(p, q, i, j) + opts.additional_paired_score(p, q);
-                            st.beta = logsumexp(st.beta, Cio_[q][p].beta + newscore); // TBType::C_INTERNAL_LOOP
+                            st.beta = logsumexp(st.beta, beta_or_pruned(Cio_[q], p) + newscore); // TBType::C_INTERNAL_LOOP
                         }
                         q = next_pair[seq[p-1]][q];
                     }
@@ -1480,7 +1506,7 @@ compute_outside(const std::string& seq, const Options& opts)
             if (i-1>=1 && j+1<=L && opts.allow_paired(seq, i-1, j+1))
             {
                 auto newscore = param_->score_single_loop(i-1, j+1, i, j) + opts.additional_paired_score(i-1, j+1);
-                st.beta = logsumexp(st.beta, Eio_[j+1][i-1].beta + newscore); // TBType::E_HELIX
+                st.beta = logsumexp(st.beta, beta_or_pruned(Eio_[j+1], i-1) + newscore); // TBType::E_HELIX
             }
 
             if (opts.max_helix > 0)
@@ -1488,7 +1514,7 @@ compute_outside(const std::string& seq, const Options& opts)
                 // C -> ((( E ))) ; helix (= max_helix_length)
                 ScoreType lp = ScoreType(0.);
                 u_int32_t m;
-                for (auto m=2; m<=opts.max_helix; m++)
+                for (m=2; m<=opts.max_helix; m++)
                 {
                     if (i-(m-1)<1 || j+(m-1)>L || !opts.allow_paired(seq, i-(m-1), j+(m-1))) break;
                     lp += opts.additional_paired_score(i-(m-1), j+(m-1));
@@ -1497,12 +1523,12 @@ compute_outside(const std::string& seq, const Options& opts)
                 {
                     lp += opts.additional_paired_score(i-(m-1), j+(m-1));
                     auto newscore = param_->score_helix(i-(m-1), j+(m-1), m) + lp;
-                    st.beta = logsumexp(st.beta, Cio_[j+(m-1)][i-(m-1)].beta + newscore); // TBType::C_HELIX_E
+                    st.beta = logsumexp(st.beta, beta_or_pruned(Cio_[j+(m-1)], i-(m-1)) + newscore); // TBType::C_HELIX_E
                 }
             }
             else
             {
-                st.beta = logsumexp(st.beta, Cio_[j][i].beta); // TBType::C_HELIX_E
+                st.beta = logsumexp(st.beta, beta_or_pruned(Cio_[j], i)); // TBType::C_HELIX_E
             }
         }
 
@@ -1510,12 +1536,12 @@ compute_outside(const std::string& seq, const Options& opts)
         for (auto& [i, st]: Nio_[j])
         {
             // E -> N ; terminal of extended helix
-            st.beta = logsumexp(st.beta, Eio_[j][i].beta); // TBType::E_TERMINAL
+            st.beta = logsumexp(st.beta, beta_or_pruned(Eio_[j], i)); // TBType::E_TERMINAL
 
             if (opts.max_helix > 0)
             {
                 // C -> N ; isolated base-pair
-                st.beta = logsumexp(st.beta, Cio_[j][i].beta + param_->score_helix(i, j, 1)); // TBType::C_TERMINAL
+                st.beta = logsumexp(st.beta, beta_or_pruned(Cio_[j], i) + param_->score_helix(i, j, 1)); // TBType::C_TERMINAL
 
                 // C -> ((( N ))) ; helix (< max_helix_length)
                 ScoreType lp = ScoreType(0.);
@@ -1524,7 +1550,7 @@ compute_outside(const std::string& seq, const Options& opts)
                     if (i-(m-1)<1 || j+(m-1)>L || !opts.allow_paired(seq, i-(m-1), j+(m-1))) break;
                     lp += opts.additional_paired_score(i-(m-1), j+(m-1));
                     auto newscore = param_->score_helix(i-(m-1), j+(m-1), m) + lp;
-                    st.beta = logsumexp(st.beta, Cio_[j+(m-1)][i-(m-1)].beta + newscore); // TBType::C_HELIX
+                    st.beta = logsumexp(st.beta, beta_or_pruned(Cio_[j+(m-1)], i-(m-1)) + newscore); // TBType::C_HELIX
                 }
             }
         }
@@ -1535,11 +1561,11 @@ compute_outside(const std::string& seq, const Options& opts)
 #ifdef HELIX_LENGTH
             // N -> ( M )
             auto newscore = param_->score_multi_loop(i, j) + opts.additional_paired_score(i, j);
-            st.beta = logsumexp(st.beta, Nio_[j][i].beta + newscore); // TBType::N_MULTI_LOOP
+            st.beta = logsumexp(st.beta, beta_or_pruned(Nio_[j], i) + newscore); // TBType::N_MULTI_LOOP
 #else
             // C -> ( M )
             auto newscore = param_->score_multi_loop(i, j) + opts.additional_paired_score(i, j);
-            st.beta = logsumexp(st.beta, Cio_[j][i].beta + newscore); // TBType::C_MULTI_LOOP
+            st.beta = logsumexp(st.beta, beta_or_pruned(Cio_[j], i) + newscore); // TBType::C_MULTI_LOOP
 #endif
 
             // extend M(i, j) to M(i, k)
@@ -1548,7 +1574,7 @@ compute_outside(const std::string& seq, const Options& opts)
             if (k>0 && allow_unpaired_range[j]>=k && opts.allow_paired(seq, i, k))
             {
                 auto newscore = param_->score_multi_unpaired(j+1, k-1);
-                st.beta = logsumexp(st.beta, Mio_[k][i].beta + newscore); // TBType::M_CLOSING
+                st.beta = logsumexp(st.beta, beta_or_pruned(Mio_[k], i) + newscore); // TBType::M_CLOSING
             }
         }
     }
@@ -1557,13 +1583,25 @@ compute_outside(const std::string& seq, const Options& opts)
 template < typename P, typename S >
 auto 
 LinFold<P, S>::
-compute_basepairing_probabilities(const std::string& seq, const Options& opts) -> std::vector<std::vector<std::pair<u_int32_t, float>>>
+compute_basepairing_probabilities(const std::string& seq, const Options& opts) const
+    -> std::vector<std::vector<std::pair<u_int32_t, float>>>
 {
-    // auto wtime = omp_get_wtime();
     const auto L = seq.size();
     const ScoreType NEG_INF = std::numeric_limits<ScoreType>::lowest();
     const auto log_partition_coefficient = Fio_[L].alpha;
-    std::vector<std::unordered_map<u_int32_t, float>> bpp(L+1);
+    std::vector<std::vector<std::pair<u_int32_t, float>>> result(L+1);
+    // No complete structure survived the constraints and beam. Subtracting
+    // two NEG_INF sentinels would yield zero and a false probability of one.
+    if (log_partition_coefficient == NEG_INF)
+        return result;
+
+    std::vector<std::unordered_map<u_int32_t, float>> by_right(L+1);
+    // Do not create entries for unreachable transitions. Apply the export
+    // cutoff only to the sum, since many small contributions can add up.
+    auto add_probability = [&](u_int32_t i, u_int32_t j, auto contribution) {
+        if (contribution > 0)
+            by_right[j][i] += contribution;
+    };
 
     const auto [next_pair, allow_unpaired_range, allow_unpaired_position] = opts.make_constraint(seq /*, "acgu"s */); // TODO: reuse these values from inside computation
 
@@ -1575,12 +1613,12 @@ compute_basepairing_probabilities(const std::string& seq, const Options& opts) -
 #ifdef HELIX_LENGTH
             // N -> ( ... )
             auto newscore = st.alpha + opts.additional_paired_score(i, j);
-            assert(newscore + Nio_[j][i].beta <= log_partition_coefficient);
-            bpp[i][j] += exp(newscore + Nio_[j][i].beta - log_partition_coefficient); // TBType::N_HAIRPIN_LOOP
+            const auto beta = beta_or_pruned(Nio_[j], i);
+            add_probability(i, j, exp(newscore + beta - log_partition_coefficient)); // TBType::N_HAIRPIN_LOOP
 #else
             // C -> ( ... )
             auto newscore = st.alpha + opts.additional_paired_score(i, j);
-            bpp[i][j] += exp(newscore + Cio_[j][i].beta - log_partition_coefficient); // TBType::C_HAIRPIN_LOOP
+            add_probability(i, j, exp(newscore + beta_or_pruned(Cio_[j], i) - log_partition_coefficient)); // TBType::C_HAIRPIN_LOOP
 #endif
         }
         if (j==1) continue; // TODO: really need this line?
@@ -1591,11 +1629,11 @@ compute_basepairing_probabilities(const std::string& seq, const Options& opts) -
 #ifdef HELIX_LENGTH
             // N -> ( M )
             auto newscore = st.alpha + param_->score_multi_loop(i, j) + opts.additional_paired_score(i, j);
-            bpp[i][j] += exp(newscore + Nio_[j][i].beta - log_partition_coefficient); // TBType::N_MULTI_LOOP
+            add_probability(i, j, exp(newscore + beta_or_pruned(Nio_[j], i) - log_partition_coefficient)); // TBType::N_MULTI_LOOP
 #else
             // C -> ( M )
             auto newscore = st.alpha + param_->score_multi_loop(i, j) + opts.additional_paired_score(i, j);
-            bpp[i][j] += exp(newscore + Cio_[j][i].beta - log_partition_coefficient); // TBType::C_MULTI_LOOP
+            add_probability(i, j, exp(newscore + beta_or_pruned(Cio_[j], i) - log_partition_coefficient)); // TBType::C_MULTI_LOOP
 #endif
         }
 
@@ -1612,9 +1650,9 @@ compute_basepairing_probabilities(const std::string& seq, const Options& opts) -
                     if (i-(m-1)<1 || j+(m-1)>L || !opts.allow_paired(seq, i-(m-1), j+(m-1))) break;
                     lp += opts.additional_paired_score(i-(m-1), j+(m-1));
                     auto newscore = st.alpha + param_->score_helix(i-(m-1), j+(m-1), m) + lp;
-                    auto p = exp(newscore + Cio_[j+(m-1)][i-(m-1)].beta - log_partition_coefficient); // TBType::C_HELIX
+                    auto p = exp(newscore + beta_or_pruned(Cio_[j+(m-1)], i-(m-1)) - log_partition_coefficient); // TBType::C_HELIX
                     for (auto k=2; k<=m; k++)
-                        bpp[i-(k-1)][j+(k-1)] += p;
+                        add_probability(i-(k-1), j+(k-1), p);
                 }
             }
         }
@@ -1626,7 +1664,7 @@ compute_basepairing_probabilities(const std::string& seq, const Options& opts) -
             if (i-1>=1 && j+1<=L && opts.allow_paired(seq, i-1, j+1))
             {
                 auto newscore = st.alpha + param_->score_single_loop(i-1, j+1, i, j) + opts.additional_paired_score(i-1, j+1);
-                bpp[i-1][j+1] += exp(newscore + Eio_[j+1][i-1].beta - log_partition_coefficient); // TBType::E_HELIX
+                add_probability(i-1, j+1, exp(newscore + beta_or_pruned(Eio_[j+1], i-1) - log_partition_coefficient)); // TBType::E_HELIX
             }
 
             if (opts.max_helix > 0)
@@ -1634,7 +1672,7 @@ compute_basepairing_probabilities(const std::string& seq, const Options& opts) -
                 // C -> ((( E ))) ; helix (= max_helix_length)
                 ScoreType lp = ScoreType(0.);
                 u_int32_t m;
-                for (auto m=2; m<=opts.max_helix; m++)
+                for (m=2; m<=opts.max_helix; m++)
                 {
                     if (i-(m-1)<1 || j+(m-1)>L || !opts.allow_paired(seq, i-(m-1), j+(m-1))) break;
                     lp += opts.additional_paired_score(i-(m-1), j+(m-1));
@@ -1643,9 +1681,9 @@ compute_basepairing_probabilities(const std::string& seq, const Options& opts) -
                 {
                     lp += opts.additional_paired_score(i-(m-1), j+(m-1));
                     auto newscore = st.alpha + param_->score_helix(i-(m-1), j+(m-1), m) + lp;
-                    auto p = exp(newscore + Cio_[j+(m-1)][i-(m-1)].beta - log_partition_coefficient); // TBType::C_HELIX_E
+                    auto p = exp(newscore + beta_or_pruned(Cio_[j+(m-1)], i-(m-1)) - log_partition_coefficient); // TBType::C_HELIX_E
                     for (auto k=2; k<=m; k++)
-                        bpp[i-(k-1)][j+(k-1)] += p;
+                        add_probability(i-(k-1), j+(k-1), p);
                 }
             }
         }
@@ -1666,7 +1704,7 @@ compute_basepairing_probabilities(const std::string& seq, const Options& opts) -
                         if (opts.allow_paired(seq, p, q) && (i-p>1 || q-j>1))
                         {
                             auto newscore = st.alpha + param_->score_single_loop(p, q, i, j) + opts.additional_paired_score(p, q);
-                            bpp[p][q] += exp(newscore + Nio_[q][p].beta - log_partition_coefficient); // TBType::N_INTERNAL_LOOP
+                            add_probability(p, q, exp(newscore + beta_or_pruned(Nio_[q], p) - log_partition_coefficient)); // TBType::N_INTERNAL_LOOP
                         }
                         q = next_pair[seq[p-1]][q];
                     }
@@ -1684,7 +1722,7 @@ compute_basepairing_probabilities(const std::string& seq, const Options& opts) -
                         if (opts.allow_paired(seq, p, q))
                         {
                             auto newscore = st.alpha + param_->score_single_loop(p, q, i, j) + opts.additional_paired_score(p, q);
-                            bpp[p][q] += exp(newscore + Cio_[q][p].beta - log_partition_coefficient); // TBType::C_INTERNAL_LOOP
+                            add_probability(p, q, exp(newscore + beta_or_pruned(Cio_[q], p) - log_partition_coefficient)); // TBType::C_INTERNAL_LOOP
                         }
                         q = next_pair[seq[p-1]][q];
                     }
@@ -1694,15 +1732,33 @@ compute_basepairing_probabilities(const std::string& seq, const Options& opts) -
         }
     }
 
-    // std::cout << omp_get_wtime()-wtime << std::endl;
-    std::vector<std::vector<std::pair<u_int32_t, float>>> bpp2(L+1);
-    for (auto i=1; i!=bpp.size(); ++i)
-    {
-        for (const auto& [j, p]: bpp[i])
-            if (p>0 && p>=opts.bpp_cutoff) bpp2[i].emplace_back(j, std::min(p, 1.0f));
-        std::sort(std::begin(bpp2[i]), std::end(bpp2[i]));
-    }
-    return bpp2;
+    // Visiting right endpoints in order produces sorted sparse output rows
+    // even when a single left endpoint has many possible partners.
+    for (u_int32_t j=1; j<=L; ++j)
+        for (const auto& [i, p]: by_right[j])
+            if (p>0 && p>=opts.bpp_cutoff)
+                result[i].emplace_back(j, std::min(p, 1.0f));
+    return result;
+}
+
+template <typename P, typename S>
+auto LinFold<P, S>::storage_stats() const -> std::tuple<size_t, size_t, size_t>
+{
+    size_t states = Fv_.size() + Fio_.size(), buckets = 0, max_beam = 0;
+    auto count = [&](const auto& table) {
+        for (const auto& row : table)
+        {
+            states += row.size();
+            buckets += row.bucket_count();
+            max_beam = std::max(max_beam, row.size());
+        }
+    };
+    count(Hv_); count(Cv_); count(Mv_); count(M1v_); count(M2v_);
+    count(Hio_); count(Cio_); count(Mio_); count(M1io_); count(M2io_);
+#ifdef HELIX_LENGTH
+    count(Nv_); count(Ev_); count(Nio_); count(Eio_);
+#endif
+    return {states, buckets, max_beam};
 }
 
 // instantiation

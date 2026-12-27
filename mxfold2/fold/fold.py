@@ -6,12 +6,16 @@ from typing import Any, Optional, cast
 import numpy as np
 import torch
 import torch.nn as nn
+from .precision import PAIR_SCORES, PAIR_MATRICES, cpu_matrix_dtype
 
 
 class AbstractFold(nn.Module):
     def __init__(self, fold_wrapper) -> None:
         super(AbstractFold, self).__init__()
         self.fold_wrapper = fold_wrapper
+
+    def wrapper_for_length(self, length):
+        return self.fold_wrapper
 
 
     def __deepcopy__(self, memo):
@@ -36,7 +40,8 @@ class AbstractFold(nn.Module):
         param_count = {}
         for n, p in param.items():
             if n.startswith("score_"):
-                param_count["count_"+n[6:]] = torch.zeros_like(p, dtype=torch.float32)
+                dtype = torch.float16 if n in PAIR_SCORES and p.dtype == torch.float16 else torch.float32
+                param_count["count_"+n[6:]] = torch.zeros_like(p, dtype=dtype)
         param.update(param_count)
         return param
 
@@ -44,22 +49,33 @@ class AbstractFold(nn.Module):
     def calculate_differentiable_score(self, v: float, param: 
                 dict[str, Any], count: dict[str, Any]) -> torch.Tensor | float:
         s = 0
+        device = next(self.parameters()).device
         for n, p in param.items():
             if n.startswith("score_"):
-                s += torch.sum(p * count["count_"+n[6:]].to(p.device))
+                product = p * count["count_"+n[6:]].to(p.device)
+                dtype = torch.float32 if product.dtype == torch.float16 else product.dtype
+                s += torch.sum(product, dtype=dtype).to(device)
         s += -cast(torch.Tensor, s).item() + v
         return s
 
     def make_param(self, seq: list[str], perturb: float = 0.) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         raise(RuntimeError('not implemented'))
 
+    @staticmethod
+    def copy_param_to_cpu(param: dict[str, Any]) -> dict[str, Any]:
+        # Preserve band-layout metadata alongside tensor scores and counts.
+        dtype = cpu_matrix_dtype(param.get('cpu_matrix_dtype', 'float32'))
+        return {k: v.to(device='cpu', dtype=dtype if k in PAIR_MATRICES else torch.float32)
+                if isinstance(v, torch.Tensor) else v for k, v in param.items()}
+
     def make_param_on_cpu(self, param: dict[str, Any]) -> dict[str, Any]:
-        param_on_cpu = { k: v.to("cpu").to(torch.float32) for k, v in param.items() }
+        param_on_cpu = self.copy_param_to_cpu(param)
         param_on_cpu = self.clear_count(param_on_cpu)
         return param_on_cpu
 
     def detect_device(self, param):
-        return next(iter(param.values())).device
+        parameter = next(self.parameters(), None)
+        return parameter.device if parameter is not None else next(iter(param.values())).device
 
     def forward(self, seq: list[str], 
             return_param: bool = False,
@@ -103,9 +119,9 @@ class AbstractFold(nn.Module):
         pairs: list[list[int]] = []
         pfs: list[float] = []
         bpps: list[np.ndarray] = []
-        paired_position_scores = None
         for i in range(len(seq)):
             param_on_cpu = self.make_param_on_cpu(param[i])
+            paired_position_scores = None
             if pseudoenergy is not None and pseudoenergy[i] is not None:
                 paired_position_scores = (-pseudoenergy[i]).tolist() 
                 while len(paired_position_scores) < len(seq[i]):
@@ -115,26 +131,20 @@ class AbstractFold(nn.Module):
                 c_i = c_i.tolist() if isinstance(c_i, torch.Tensor) else c_i
                 r_i = None if reference is None else reference[i]
                 r_i = r_i.tolist() if isinstance(r_i, torch.Tensor) else r_i
-                self.fold_wrapper.compute_viterbi(seq[i], param_on_cpu,
-                            max_internal_length=max_internal_length if max_internal_length is not None else len(seq[i]),
-                            max_helix_length=max_helix_length,
-                            allowed_pairs="aucggu",
-                            constraint=c_i, reference=r_i, 
-                            paired_position_scores=paired_position_scores,
-                            loss_pos_paired=loss_pos_paired[i], loss_neg_paired=loss_neg_paired[i],
-                            loss_pos_unpaired=loss_pos_unpaired[i], loss_neg_unpaired=loss_neg_unpaired[i])
-                v, pred, pair = self.fold_wrapper.traceback_viterbi()
+                options = dict(
+                    max_internal_length=max_internal_length if max_internal_length is not None else len(seq[i]),
+                    max_helix_length=max_helix_length,
+                    allowed_pairs="aucggu",
+                    constraint=c_i, reference=r_i,
+                    paired_position_scores=paired_position_scores,
+                    loss_pos_paired=loss_pos_paired[i], loss_neg_paired=loss_neg_paired[i],
+                    loss_pos_unpaired=loss_pos_unpaired[i], loss_neg_unpaired=loss_neg_unpaired[i])
+                wrapper = self.wrapper_for_length(len(seq[i]))
+                wrapper.compute_viterbi(seq[i], param_on_cpu, **options)
+                v, pred, pair = wrapper.traceback_viterbi()
 
                 if return_partfunc:
-                    pf, bpp = self.fold_wrapper.compute_basepairing_probabilities(seq[i], param_on_cpu,
-                                max_internal_length=max_internal_length if max_internal_length is not None else len(seq[i]),
-                                max_helix_length=max_helix_length,
-                                allowed_pairs="aucggu",
-                                constraint=constraint[i].tolist() if constraint is not None else None, 
-                                reference=reference[i].tolist() if reference is not None else None, 
-                                paired_position_scores=paired_position_scores,
-                                loss_pos_paired=loss_pos_paired[i], loss_neg_paired=loss_neg_paired[i],
-                                loss_pos_unpaired=loss_pos_unpaired[i], loss_neg_unpaired=loss_neg_unpaired[i])
+                    pf, bpp = wrapper.compute_basepairing_probabilities(seq[i], param_on_cpu, **options)
                     pfs.append(pf)
                     bpps.append(bpp)
             if torch.is_grad_enabled():
@@ -143,11 +153,11 @@ class AbstractFold(nn.Module):
                 return_param = True
                 for n, p in param_on_cpu.items():
                     if n.startswith('count_'):
-                        param[i][n] = p.to(self.detect_device(param[i]))
+                        param[i][n] = p.to(param[i]['score_' + n[6:]].device)
                     elif n in param[i] and isinstance(param[i][n], dict):
                         for n2, p2 in p.items():
                             if n2.startswith('count_'):
-                                param[i][n][n2] = p2.to(self.detect_device(param[i]))
+                                param[i][n][n2] = p2.to(param[i][n]['score_' + n2[6:]].device)
             ss.append(v)
             preds.append(pred)
             pairs.append(pair)

@@ -20,7 +20,7 @@ pybind11_add_module(interface
     compbpseq.cpp compbpseq.h
     param/turner.cpp param/turner.h 
     param/contrafold.cpp param/contrafold.h 
-    param/positional.cpp param/positional.h 
+    param/positional.cpp param/positional.h param/pair_matrix.h
     param/positional_bl.cpp param/positional_bl.h 
     param/positional_1d.cpp param/positional_1d.h 
     param/bpscore.cpp param/bpscore.h     

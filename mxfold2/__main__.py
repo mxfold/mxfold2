@@ -1,4 +1,3 @@
-from zmq.backend import has
 import os
 import sys
 from argparse import ArgumentParser

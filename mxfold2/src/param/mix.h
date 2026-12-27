@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <pybind11/pybind11.h>
 #include "turner.h"
 #include "contrafold.h"
@@ -62,8 +63,17 @@ class MixedNearestNeighborTempl
         }
 
     private:
+        // Whole structural terms use the span of their closing pair (or
+        // unpaired interval). A grouped helix uses its outermost pair.
+        bool use_turner_only(size_t i, size_t j) const
+        {
+            return max_pair_distance_ >= 0 &&
+                (i > j ? i - j : j - i) > static_cast<size_t>(max_pair_distance_);
+        }
+
         T turner_;
         P positional_;
+        int64_t max_pair_distance_;
         ScoreType score_weight_turner_;
         ScoreType score_weight_positional_;
         ScoreType count_weight_turner_;

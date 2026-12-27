@@ -267,6 +267,17 @@ class LinFoldWrapper : public FoldWrapper<LinFold<ParamClass>>
     using Options = typename FoldWrapper<LinFold<ParamClass>>::Options;
 public:
     LinFoldWrapper(u_int32_t beam_size=100) : beam_size_(beam_size) {}
+
+    auto storage_stats() const
+    {
+        auto [states, buckets, max_beam] = f_ ? f_->storage_stats()
+            : std::tuple<size_t, size_t, size_t>{0, 0, 0};
+        py::dict stats;
+        stats["states"] = states;
+        stats["buckets"] = buckets;
+        stats["max_beam"] = max_beam;
+        return stats;
+    }
     
     void set_param(const std::string& seq, py::object pa)
     {
@@ -328,6 +339,7 @@ public:
                 constraint, reference, pos_paired, neg_paired, pos_unpaired, neg_unpaired, 
                 paired_position_scores);
 
+        options_.beam_size(beam_size_);
         auto ret = f_->compute_inside(seq_, options_);
         f_->compute_outside(seq_, options_);
         auto bpp = f_->compute_basepairing_probabilities(seq_, options_);
@@ -647,6 +659,7 @@ PYBIND11_MODULE(interface, m)
 
     py::class_<LinFoldWrapper<TurnerNearestNeighbor>>(m, "LinFoldTurnerWrapper")
         .def(py::init<int>(), "constructor", "beam_size"_a=100)
+        .def("storage_stats", &LinFoldWrapper<TurnerNearestNeighbor>::storage_stats)
         .def("compute_viterbi", &LinFoldWrapper<TurnerNearestNeighbor>::compute_viterbi, 
             "predict RNA secondary structure with LinFold-V model", 
             "seq"_a, "param"_a, 
@@ -680,6 +693,7 @@ PYBIND11_MODULE(interface, m)
 
     py::class_<LinFoldWrapper<CONTRAfoldNearestNeighbor>>(m, "LinFoldCONTRAWrapper")
         .def(py::init<int>(), "constructor", "beam_size"_a=100)
+        .def("storage_stats", &LinFoldWrapper<CONTRAfoldNearestNeighbor>::storage_stats)
         .def("compute_viterbi", &LinFoldWrapper<CONTRAfoldNearestNeighbor>::compute_viterbi, 
             "predict RNA secondary structure with LinFold-C model", 
             "seq"_a, "param"_a, 
@@ -774,6 +788,7 @@ PYBIND11_MODULE(interface, m)
 #endif
     py::class_<LinFoldWrapper<PositionalNearestNeighbor>>(m, "LinFoldPositionalWrapper")
         .def(py::init<int>(), "constructor", "beam_size"_a=100)
+        .def("storage_stats", &LinFoldWrapper<PositionalNearestNeighbor>::storage_stats)
         .def("compute_viterbi", &LinFoldWrapper<PositionalNearestNeighbor>::compute_viterbi, 
             "Predict RNA secondary structure with Mixed LinearFold Model", 
             "seq"_a, "param"_a, 
@@ -807,6 +822,7 @@ PYBIND11_MODULE(interface, m)
 
     py::class_<LinFoldWrapper<MixedNearestNeighbor>>(m, "MixedLinFoldPositionalWrapper")
         .def(py::init<int>(), "constructor", "beam_size"_a=100)
+        .def("storage_stats", &LinFoldWrapper<MixedNearestNeighbor>::storage_stats)
         .def("compute_viterbi", &LinFoldWrapper<MixedNearestNeighbor>::compute_viterbi, 
             "Predict RNA secondary structure with Mixed LinFold Model", 
             "seq"_a, "param"_a, 
@@ -823,7 +839,7 @@ PYBIND11_MODULE(interface, m)
             "paired_position_scores"_a=py::none())
         .def("traceback_viterbi", &LinFoldWrapper<MixedNearestNeighbor>::traceback_viterbi,
             "traceback for LinFold model")
-        .def("compute_viterbi", &LinFoldWrapper<MixedNearestNeighbor>::compute_basepairing_probabilities, 
+        .def("compute_basepairing_probabilities", &LinFoldWrapper<MixedNearestNeighbor>::compute_basepairing_probabilities,
             "Partition function with Mixed LinearFold Model", 
             "seq"_a, "param"_a, 
             "min_hairpin_length"_a=3, 
@@ -840,6 +856,7 @@ PYBIND11_MODULE(interface, m)
 
     py::class_<LinFoldWrapper<MixedNearestNeighbor1D>>(m, "MixedLinFoldPositional1DWrapper")
         .def(py::init<int>(), "constructor", "beam_size"_a=100)
+        .def("storage_stats", &LinFoldWrapper<MixedNearestNeighbor1D>::storage_stats)
         .def("compute_viterbi", &LinFoldWrapper<MixedNearestNeighbor1D>::compute_viterbi,
             "Predict RNA secondary structure with Mixed LinearFold Model",
             "seq"_a, "param"_a,
@@ -856,7 +873,7 @@ PYBIND11_MODULE(interface, m)
             "paired_position_scores"_a=py::none())
         .def("traceback_viterbi", &LinFoldWrapper<MixedNearestNeighbor1D>::traceback_viterbi,
             "traceback for LinFold model")
-        .def("compute_viterbi", &LinFoldWrapper<MixedNearestNeighbor1D>::compute_basepairing_probabilities,
+        .def("compute_basepairing_probabilities", &LinFoldWrapper<MixedNearestNeighbor1D>::compute_basepairing_probabilities,
             "Partition function with Mixed LinearFold Model",
             "seq"_a, "param"_a,
             "min_hairpin_length"_a=3,
